@@ -1,0 +1,34 @@
+# Build directories
+build/
+build_ios/
+cmake-build-*/
+
+# IDE files
+.idea/
+*.xcworkspace
+xcuserdata/
+*.xcuserstate
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Compiled files
+*.o
+*.a
+*.dylib
+*.so
+
+# JUCE generated
+JuceLibraryCode/
+
+# Xcode
+DerivedData/
+*.pbxuser
+*.mode1v3
+*.mode2v3
+*.perspectivev3
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
