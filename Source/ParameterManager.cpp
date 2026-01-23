@@ -9,7 +9,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout ParameterManager::createPara
         SLICE_COUNT_PARAM_ID,
         "Slice Count",
         juce::StringArray{"1", "4", "8", "16", "32"},
-        1,  // Default to 4 slices
+        0,  // Default to 1 slice
         juce::AudioParameterChoiceAttributes{}
             .withLabel("slices")
             .withStringFromValueFunction([](float value, int) {
@@ -104,7 +104,7 @@ ParameterManager::~ParameterManager()
 
 int ParameterManager::getSliceCount() const
 {
-    int index = getChoiceParameterValue(SLICE_COUNT_PARAM_ID, 1);
+    int index = getChoiceParameterValue(SLICE_COUNT_PARAM_ID, 0);  // Default index 0 = 1 slice
     return indexToSliceCount(index);
 }
 
@@ -176,7 +176,7 @@ int ParameterManager::indexToSliceCount(int index)
         case 2: return 8;
         case 3: return 16;
         case 4: return 32;
-        default: return 4;
+        default: return 1;  // Default to 1 slice
     }
 }
 
@@ -189,7 +189,7 @@ int ParameterManager::sliceCountToIndex(int sliceCount)
         case 8: return 2;
         case 16: return 3;
         case 32: return 4;
-        default: return 1;
+        default: return 0;  // Default to index 0 = 1 slice
     }
 }
 

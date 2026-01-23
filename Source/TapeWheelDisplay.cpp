@@ -10,33 +10,75 @@ TapeWheelDisplay::~TapeWheelDisplay()
     stopTimer();
 }
 
-float TapeWheelDisplay::angularVelocityToSamplesPerSecond() const
+// === CONVERSION HELPERS ===
+
+int64_t TapeWheelDisplay::angleToSamples(float angleRadians) const
 {
-    // Convert angular velocity (rad/s) to audio samples per second
-    // Formula: samples/rotation = SECONDS_PER_ROTATION * sampleRate
-    //          samples/second = angular_velocity * samples/rotation / (2 * PI)
-    float samplesPerRotation = SECONDS_PER_ROTATION * static_cast<float>(currentSampleRate);
-    return angularVelocity * samplesPerRotation / juce::MathConstants<float>::twoPi;
+    // 2π radians = 1 rotation = 1.8s of audio = 1.8 × sampleRate samples
+    float rotations = angleRadians / juce::MathConstants<float>::twoPi;
+    return static_cast<int64_t>(rotations * SECONDS_PER_ROTATION * currentSampleRate);
 }
 
-float TapeWheelDisplay::wheelAngleToNormalizedPosition() const
+float TapeWheelDisplay::samplesToAngle(int64_t samples) const
 {
-    if (recordingLengthSamples <= 0)
+    // Inverse of angleToSamples
+    float samplesPerRotation = SECONDS_PER_ROTATION * static_cast<float>(currentSampleRate);
+    if (samplesPerRotation <= 0.0f)
         return 0.0f;
 
-    // Convert wheel angle to audio samples
-    // wheelAngle (radians) / 2π = rotations
-    // rotations × SECONDS_PER_ROTATION × sampleRate = audio samples
-    float rotations = wheelAngle / juce::MathConstants<float>::twoPi;
-    float audioSamples = rotations * SECONDS_PER_ROTATION * static_cast<float>(currentSampleRate);
-
-    // Wrap to buffer length and normalize
-    float wrappedSamples = std::fmod(audioSamples, static_cast<float>(recordingLengthSamples));
-    if (wrappedSamples < 0.0f)
-        wrappedSamples += static_cast<float>(recordingLengthSamples);
-
-    return wrappedSamples / static_cast<float>(recordingLengthSamples);
+    float rotations = static_cast<float>(samples) / samplesPerRotation;
+    return rotations * juce::MathConstants<float>::twoPi;
 }
+
+void TapeWheelDisplay::notifyScrubDelta(int64_t deltaSamples)
+{
+    listeners.call([deltaSamples](Listener& l) { l.wheelScrubDelta(deltaSamples); });
+}
+
+// === VISUAL SYNC ===
+
+void TapeWheelDisplay::setMarkerSample(int64_t samplePosition)
+{
+    // Only update visual when not interacting
+    if (isDragging || isInMomentum)
+        return;
+
+    wheelAngle = samplesToAngle(samplePosition);
+
+    // Update display position
+    if (recordingLengthSamples > 0)
+    {
+        int64_t wrappedSample = samplePosition % recordingLengthSamples;
+        if (wrappedSample < 0)
+            wrappedSample += recordingLengthSamples;
+        displayPosition = static_cast<float>(wrappedSample) / static_cast<float>(recordingLengthSamples);
+    }
+
+    repaint();
+}
+
+void TapeWheelDisplay::setDisplayPosition(float normalizedPosition)
+{
+    displayPosition = juce::jlimit(0.0f, 1.0f, normalizedPosition);
+    repaint();
+}
+
+void TapeWheelDisplay::setSliceMarkers(const std::vector<int>& markers, int totalLength)
+{
+    normalizedSlicePositions.clear();
+
+    if (totalLength > 0)
+    {
+        for (int marker : markers)
+        {
+            normalizedSlicePositions.push_back(static_cast<float>(marker) / totalLength);
+        }
+    }
+
+    repaint();
+}
+
+// === DRAWING ===
 
 void TapeWheelDisplay::paint(juce::Graphics& g)
 {
@@ -99,8 +141,7 @@ void TapeWheelDisplay::drawPositionMarker(juce::Graphics& g, juce::Rectangle<flo
     auto center = bounds.getCentre();
     float radius = bounds.getWidth() / 2.0f;
 
-    // Position marker follows wheel rotation, not buffer position
-    // This gives consistent visual feedback: 1 rotation = 1.8s of audio
+    // Position marker follows wheel rotation
     float markerAngle = -juce::MathConstants<float>::halfPi + wheelAngle;
     float markerRadius = radius * 0.9f;
 
@@ -152,14 +193,13 @@ void TapeWheelDisplay::drawSpeedDisplay(juce::Graphics& g, juce::Rectangle<float
     g.setColour(juce::Colours::white);
     g.setFont(juce::FontOptions(14.0f));
 
-    juce::String posText = juce::String(static_cast<int>(playheadPosition * 100)) + "%";
+    juce::String posText = juce::String(static_cast<int>(displayPosition * 100)) + "%";
     g.drawText(posText, bounds, juce::Justification::centred);
 
-    // Show status based on motor and interaction state
+    // Show status
     if (motorEnabled || isDragging || isInMomentum)
     {
-        // Calculate playback speed as a multiple of normal speed
-        float samplesPerSec = std::abs(angularVelocityToSamplesPerSecond());
+        float samplesPerSec = std::abs(angleToSamples(angularVelocity));
         float speedMultiple = samplesPerSec / static_cast<float>(currentSampleRate);
 
         juce::String speedText;
@@ -167,7 +207,6 @@ void TapeWheelDisplay::drawSpeedDisplay(juce::Graphics& g, juce::Rectangle<float
 
         if (isDragging)
         {
-            // User is interacting
             if (std::abs(angularVelocity) < MIN_ANGULAR_VELOCITY)
                 speedText = "PAUSED";
             else if (angularVelocity > 0)
@@ -178,17 +217,11 @@ void TapeWheelDisplay::drawSpeedDisplay(juce::Graphics& g, juce::Rectangle<float
         }
         else if (motorEnabled)
         {
-            // Motor running
-            if (isInMomentum)
-                modeText = "RESUMING";  // Transitioning back to motor speed
-            else
-                modeText = "PLAY";
-
+            modeText = isInMomentum ? "RESUMING" : "PLAY";
             speedText = juce::String(speedMultiple, 1) + "x";
         }
         else
         {
-            // Momentum decay (motor off)
             if (angularVelocity > MIN_ANGULAR_VELOCITY)
                 speedText = ">> " + juce::String(speedMultiple, 1) + "x";
             else if (angularVelocity < -MIN_ANGULAR_VELOCITY)
@@ -205,7 +238,6 @@ void TapeWheelDisplay::drawSpeedDisplay(juce::Graphics& g, juce::Rectangle<float
         labelBounds = labelBounds.removeFromBottom(40.0f).removeFromTop(20.0f);
         g.drawText(speedText, labelBounds, juce::Justification::centred);
 
-        // Mode label
         g.setColour((motorEnabled ? juce::Colour(0xff00ff88) : juce::Colour(0xff00aaff)).withAlpha(0.7f));
         auto modeLabelBounds = bounds.removeFromBottom(20.0f);
         g.drawText(modeText, modeLabelBounds, juce::Justification::centred);
@@ -216,27 +248,27 @@ void TapeWheelDisplay::resized()
 {
 }
 
+// === MOUSE INTERACTION ===
+
 void TapeWheelDisplay::mouseDown(const juce::MouseEvent& event)
 {
     isDragging = true;
     isInMomentum = false;
+
+    // Touch immediately stops the wheel
+    angularVelocity = 0.0f;
+
     lastDragPosition = event.position;
     lastAngle = getAngleFromPosition(event.position, getLocalBounds().toFloat().getCentre());
     lastDragTime = juce::Time::currentTimeMillis();
 
-    // Touch immediately pauses the wheel (velocity = 0)
-    // This simulates putting your finger on a spinning platter
-    angularVelocity = 0.0f;
-
-    // Timer should keep running if motor is enabled
-    if (!motorEnabled)
-    {
-        stopTimer();
+    // Start timer for physics
+    if (!isTimerRunning())
         startTimerHz(static_cast<int>(TIMER_HZ));
-        listeners.call([](Listener& l) { l.wheelPlaybackStarted(); });
-    }
 
-    notifyVelocityChange();
+    // Notify that interaction started (pauses motor in PlaybackEngine)
+    listeners.call([](Listener& l) { l.wheelInteractionStarted(); });
+
     repaint();
 }
 
@@ -250,7 +282,8 @@ void TapeWheelDisplay::mouseDrag(const juce::MouseEvent& event)
 
     juce::int64 currentTime = juce::Time::currentTimeMillis();
     float timeDelta = static_cast<float>(currentTime - lastDragTime) / 1000.0f;
-    if (timeDelta < 0.001f) timeDelta = 0.001f;  // Prevent division by zero
+    if (timeDelta < 0.001f)
+        timeDelta = 0.001f;
 
     float angleDelta = currentAngle - lastAngle;
 
@@ -260,25 +293,31 @@ void TapeWheelDisplay::mouseDrag(const juce::MouseEvent& event)
     else if (angleDelta < -juce::MathConstants<float>::pi)
         angleDelta += juce::MathConstants<float>::twoPi;
 
-    // Update wheel visual angle
+    // Update wheel visual angle for immediate feedback
     wheelAngle += angleDelta;
 
     // Calculate angular velocity (radians per second)
-    // Positive = clockwise = forward, Negative = counter-clockwise = backward
     angularVelocity = angleDelta / timeDelta;
-
-    // Clamp angular velocity to reasonable range (about +/- 4 rotations per second)
     angularVelocity = juce::jlimit(-25.0f, 25.0f, angularVelocity);
 
-    // NOTE: We do NOT calculate position here. PlaybackEngine owns the position.
-    // The wheel only reports velocity, and PlaybackEngine reports position back.
+    // Convert angle delta to sample delta and notify
+    int64_t deltaSamples = angleToSamples(angleDelta);
+    notifyScrubDelta(deltaSamples);
+
+    // Update display position
+    if (recordingLengthSamples > 0)
+    {
+        int64_t currentSamples = angleToSamples(wheelAngle);
+        int64_t wrappedSamples = currentSamples % recordingLengthSamples;
+        if (wrappedSamples < 0)
+            wrappedSamples += recordingLengthSamples;
+        displayPosition = static_cast<float>(wrappedSamples) / static_cast<float>(recordingLengthSamples);
+    }
 
     lastAngle = currentAngle;
     lastDragPosition = event.position;
     lastDragTime = currentTime;
 
-    notifyVelocityChange();
-    notifyPositionChange();  // Wheel position drives playback position
     repaint();
 }
 
@@ -286,62 +325,49 @@ void TapeWheelDisplay::mouseUp(const juce::MouseEvent&)
 {
     isDragging = false;
 
-    if (motorEnabled)
+    // Start momentum if there's significant velocity
+    if (std::abs(angularVelocity) > MIN_ANGULAR_VELOCITY * 10)
     {
-        // Motor is running - trigger smooth transition back to motor speed
-        // isInMomentum means "transitioning" in motor mode
         isInMomentum = true;
-        // Timer already running, timerCallback will handle acceleration to target
     }
     else
     {
-        // Motor off - original scrub behavior
-        // Start momentum if there's significant angular velocity
-        if (std::abs(angularVelocity) > MIN_ANGULAR_VELOCITY * 10)
-        {
-            isInMomentum = true;
-            // Timer already running from mouseDown
-        }
-        else
-        {
-            // No momentum, stop scrubbing
-            isInMomentum = false;
-            angularVelocity = 0.0f;
-            stopTimer();
-            notifyVelocityChange();
-            listeners.call([](Listener& l) { l.wheelPlaybackStopped(); });
-        }
+        angularVelocity = 0.0f;
+        isInMomentum = false;
     }
+
+    // Notify that interaction ended (resumes motor if enabled)
+    listeners.call([](Listener& l) { l.wheelInteractionEnded(); });
 
     repaint();
 }
 
 void TapeWheelDisplay::mouseWheelMove(const juce::MouseEvent&, const juce::MouseWheelDetails& wheel)
 {
-    // Mouse wheel provides fine scrub control via velocity impulse
-    float rotationFraction = wheel.deltaY * 0.1f;  // Small increments
+    // Mouse wheel provides fine scrub control
+    float rotationFraction = wheel.deltaY * 0.1f;
+    float angleDelta = rotationFraction * juce::MathConstants<float>::twoPi;
 
-    // Update wheel visual angle
-    wheelAngle += rotationFraction * juce::MathConstants<float>::twoPi;
+    wheelAngle += angleDelta;
 
-    // Provide a velocity impulse for audio scrubbing
-    // Convert rotation to angular velocity (rad/s) - assume wheel scroll takes ~0.1s
-    angularVelocity = rotationFraction * juce::MathConstants<float>::twoPi * 10.0f;
+    // Convert to samples and notify
+    int64_t deltaSamples = angleToSamples(angleDelta);
+    notifyScrubDelta(deltaSamples);
 
-    // Start scrub if not already
-    if (!isDragging && !isInMomentum)
+    // Update display position
+    if (recordingLengthSamples > 0)
     {
-        listeners.call([](Listener& l) { l.wheelPlaybackStarted(); });
+        int64_t currentSamples = angleToSamples(wheelAngle);
+        int64_t wrappedSamples = currentSamples % recordingLengthSamples;
+        if (wrappedSamples < 0)
+            wrappedSamples += recordingLengthSamples;
+        displayPosition = static_cast<float>(wrappedSamples) / static_cast<float>(recordingLengthSamples);
     }
 
-    notifyVelocityChange();
     repaint();
-
-    // Quick decay for mouse wheel - stop scrub after brief moment
-    angularVelocity = 0.0f;
-    notifyVelocityChange();
-    listeners.call([](Listener& l) { l.wheelPlaybackStopped(); });
 }
+
+// === PHYSICS TIMER ===
 
 void TapeWheelDisplay::timerCallback()
 {
@@ -349,84 +375,47 @@ void TapeWheelDisplay::timerCallback()
 
     if (isDragging)
     {
-        // During drag, velocity is calculated in mouseDrag
-        // Just ensure we're reporting it
+        // Drag handles its own updates
         return;
     }
 
     if (motorEnabled)
     {
-        // Motor is running (playback mode)
+        // Motor is running
         if (isInMomentum)
         {
-            // User just released - blend from current velocity back to motor target
-            // Physics: motor force + friction combine, direction-aware
-
+            // User just released - blend velocity toward motor target
             float velocityDiff = motorTargetVelocity - angularVelocity;
 
-            // Check if current velocity opposes motor direction
-            // Opposing means: motor wants forward (+) but we're going backward (-), or vice versa
-            bool isOpposingMotor = (motorTargetVelocity > 0 && angularVelocity < 0) ||
-                                   (motorTargetVelocity < 0 && angularVelocity > 0);
-
-            // Also consider "overshooting" - going faster than motor in same direction
-            bool isOvershooting = (motorTargetVelocity > 0 && angularVelocity > motorTargetVelocity) ||
-                                  (motorTargetVelocity < 0 && angularVelocity < motorTargetVelocity);
+            // Check if going opposite to motor
+            bool isOpposing = (motorTargetVelocity > 0 && angularVelocity < 0) ||
+                              (motorTargetVelocity < 0 && angularVelocity > 0);
 
             if (std::abs(velocityDiff) < MIN_ANGULAR_VELOCITY)
             {
-                // Close enough to target, snap to it
+                // Close enough to target
                 angularVelocity = motorTargetVelocity;
                 isInMomentum = false;
             }
-            else if (isOpposingMotor)
+            else if (isOpposing)
             {
-                // Going AGAINST motor direction - motor + friction both fight the motion
-                // This should feel like the motor is actively braking
-
-                // Apply strong motor brake force
+                // Going AGAINST motor - strong brake
                 float brakeForce = MOTOR_OPPOSING_BRAKE;
                 float acceleration = (velocityDiff > 0) ? brakeForce : -brakeForce;
                 angularVelocity += acceleration * deltaTime;
-
-                // Also apply boosted friction (motor resistance)
                 angularVelocity *= MOTOR_FRICTION_BOOST;
 
-                // Check if we've crossed zero (stopped opposing)
+                // Check if crossed zero
                 if ((motorTargetVelocity > 0 && angularVelocity >= 0) ||
                     (motorTargetVelocity < 0 && angularVelocity <= 0))
                 {
-                    // Crossed zero - now accelerating toward target
-                    // Don't overshoot into opposing again
                     if (std::abs(angularVelocity) > std::abs(motorTargetVelocity))
                         angularVelocity = motorTargetVelocity;
                 }
             }
-            else if (isOvershooting)
-            {
-                // Going faster than motor wants - friction + motor pull back
-                // Less aggressive than opposing, but still decelerates
-
-                // Apply normal motor force (pulling back toward target)
-                float acceleration = (velocityDiff > 0) ? MOTOR_ACCELERATION : -MOTOR_ACCELERATION;
-                angularVelocity += acceleration * deltaTime;
-
-                // Apply normal friction
-                angularVelocity *= DEFAULT_WHEEL_FRICTION;
-
-                // Don't undershoot
-                if ((motorTargetVelocity > 0 && angularVelocity < motorTargetVelocity) ||
-                    (motorTargetVelocity < 0 && angularVelocity > motorTargetVelocity))
-                {
-                    angularVelocity = motorTargetVelocity;
-                    isInMomentum = false;
-                }
-            }
             else
             {
-                // Going same direction but slower than motor - motor accelerates us
-                // This is the "helping hand" case
-
+                // Same direction - normal acceleration
                 float acceleration = (velocityDiff > 0) ? MOTOR_ACCELERATION : -MOTOR_ACCELERATION;
                 angularVelocity += acceleration * deltaTime;
 
@@ -445,145 +434,68 @@ void TapeWheelDisplay::timerCallback()
             angularVelocity = motorTargetVelocity;
         }
 
-        // Update wheel visual angle based on velocity
+        // Update wheel visual and notify
         float angleDelta = angularVelocity * deltaTime;
         wheelAngle += angleDelta;
 
-        notifyVelocityChange();
-        notifyPositionChange();  // Wheel position drives playback position
+        int64_t deltaSamples = angleToSamples(angleDelta);
+        notifyScrubDelta(deltaSamples);
+
+        // Update display position
+        if (recordingLengthSamples > 0)
+        {
+            int64_t currentSamples = angleToSamples(wheelAngle);
+            int64_t wrappedSamples = currentSamples % recordingLengthSamples;
+            if (wrappedSamples < 0)
+                wrappedSamples += recordingLengthSamples;
+            displayPosition = static_cast<float>(wrappedSamples) / static_cast<float>(recordingLengthSamples);
+        }
+
         repaint();
     }
     else if (isInMomentum)
     {
-        // Motor off, but user momentum is decaying (original scrub behavior)
-
-        // Check if velocity is below threshold
+        // Motor off, momentum decaying
         if (std::abs(angularVelocity) < MIN_ANGULAR_VELOCITY)
         {
             angularVelocity = 0.0f;
             isInMomentum = false;
             stopTimer();
-            notifyVelocityChange();
-            listeners.call([](Listener& l) { l.wheelPlaybackStopped(); });
             repaint();
             return;
         }
 
-        // Apply physics: friction and drag
+        // Apply friction
         angularVelocity *= DEFAULT_WHEEL_FRICTION;
         angularVelocity -= angularVelocity * DEFAULT_WHEEL_DRAG;
 
-        // Update wheel visual angle based on velocity
+        // Update wheel visual and notify
         float angleDelta = angularVelocity * deltaTime;
         wheelAngle += angleDelta;
 
-        notifyVelocityChange();
-        notifyPositionChange();  // Wheel position drives playback position
+        int64_t deltaSamples = angleToSamples(angleDelta);
+        notifyScrubDelta(deltaSamples);
+
+        // Update display position
+        if (recordingLengthSamples > 0)
+        {
+            int64_t currentSamples = angleToSamples(wheelAngle);
+            int64_t wrappedSamples = currentSamples % recordingLengthSamples;
+            if (wrappedSamples < 0)
+                wrappedSamples += recordingLengthSamples;
+            displayPosition = static_cast<float>(wrappedSamples) / static_cast<float>(recordingLengthSamples);
+        }
+
         repaint();
     }
     else
     {
-        // Nothing happening, stop timer
+        // Nothing happening
         stopTimer();
     }
 }
 
-void TapeWheelDisplay::updateFromAngularVelocity(float deltaTime)
-{
-    // This helper could be used for updating position from velocity
-    // Currently the logic is inline in timerCallback
-}
-
-void TapeWheelDisplay::setPlayheadPosition(float position)
-{
-    position = juce::jlimit(0.0f, 1.0f, position);
-
-    // When motor is enabled, wheel angle is driven by timerCallback
-    // We only update playheadPosition for display purposes (percentage text)
-    if (motorEnabled)
-    {
-        // Don't update wheelAngle - it's driven by motor velocity
-        lastPlayheadPosition = position;
-        playheadPosition = position;
-        repaint();
-        return;
-    }
-
-    // When NOT motor-driven and NOT scrubbing, update wheel rotation based on audio time elapsed
-    // This maintains the 1.8s per rotation standard during external playback
-    if (!isDragging && !isInMomentum && recordingLengthSamples > 0)
-    {
-        float positionDelta = position - lastPlayheadPosition;
-
-        // Handle wrap-around (looping)
-        if (positionDelta > 0.5f)
-            positionDelta -= 1.0f;
-        else if (positionDelta < -0.5f)
-            positionDelta += 1.0f;
-
-        // Convert position delta to audio time
-        float recordingDuration = static_cast<float>(recordingLengthSamples) / static_cast<float>(currentSampleRate);
-        float audioTimeDelta = positionDelta * recordingDuration;
-
-        // Convert audio time to wheel rotation (1 rotation = 1.8s)
-        float rotationDelta = (audioTimeDelta / SECONDS_PER_ROTATION) * juce::MathConstants<float>::twoPi;
-        wheelAngle += rotationDelta;
-    }
-
-    lastPlayheadPosition = position;
-    playheadPosition = position;
-    repaint();
-}
-
-float TapeWheelDisplay::getPlayheadPosition() const
-{
-    return playheadPosition;
-}
-
-void TapeWheelDisplay::setSliceMarkers(const std::vector<int>& markers, int totalLength)
-{
-    normalizedSlicePositions.clear();
-
-    if (totalLength > 0)
-    {
-        for (int marker : markers)
-        {
-            normalizedSlicePositions.push_back(static_cast<float>(marker) / totalLength);
-        }
-    }
-
-    repaint();
-}
-
-float TapeWheelDisplay::getAngleFromPosition(juce::Point<float> pos, juce::Point<float> center)
-{
-    return std::atan2(pos.y - center.y, pos.x - center.x);
-}
-
-void TapeWheelDisplay::notifyVelocityChange()
-{
-    // Convert angular velocity to samples per second for audio playback
-    float samplesPerSecond = angularVelocityToSamplesPerSecond();
-    listeners.call([samplesPerSecond](Listener& l) { l.wheelVelocityChanged(samplesPerSecond); });
-}
-
-void TapeWheelDisplay::notifyPositionChange()
-{
-    // Notify listeners of the current wheel position in the buffer
-    float position = wheelAngleToNormalizedPosition();
-    playheadPosition = position;  // Update for display
-    listeners.call([position](Listener& l) { l.wheelPositionChanged(position); });
-}
-
-void TapeWheelDisplay::addListener(Listener* listener)
-{
-    listeners.add(listener);
-}
-
-void TapeWheelDisplay::removeListener(Listener* listener)
-{
-    listeners.remove(listener);
-}
+// === MOTOR CONTROL ===
 
 void TapeWheelDisplay::setMotorEnabled(bool enabled)
 {
@@ -595,27 +507,19 @@ void TapeWheelDisplay::setMotorEnabled(bool enabled)
     if (motorEnabled)
     {
         // Calculate target velocity: 1 rotation per SECONDS_PER_ROTATION
-        // At normal speed (1.0x), angular velocity = 2π / SECONDS_PER_ROTATION rad/s
         motorTargetVelocity = (juce::MathConstants<float>::twoPi / SECONDS_PER_ROTATION) * motorSpeed;
 
-        // Start timer if not already running
         if (!isTimerRunning())
             startTimerHz(static_cast<int>(TIMER_HZ));
-
-        // Notify that scrubbing/playback has started
-        listeners.call([](Listener& l) { l.wheelPlaybackStarted(); });
     }
     else
     {
         motorTargetVelocity = 0.0f;
 
-        // If not in momentum or dragging, stop everything
         if (!isDragging && !isInMomentum)
         {
             angularVelocity = 0.0f;
             stopTimer();
-            notifyVelocityChange();
-            listeners.call([](Listener& l) { l.wheelPlaybackStopped(); });
         }
     }
 
@@ -626,9 +530,25 @@ void TapeWheelDisplay::setMotorSpeed(float speedMultiplier)
 {
     motorSpeed = juce::jlimit(0.0f, 4.0f, speedMultiplier);
 
-    // Update target velocity if motor is running
     if (motorEnabled)
     {
         motorTargetVelocity = (juce::MathConstants<float>::twoPi / SECONDS_PER_ROTATION) * motorSpeed;
     }
+}
+
+// === HELPERS ===
+
+float TapeWheelDisplay::getAngleFromPosition(juce::Point<float> pos, juce::Point<float> center)
+{
+    return std::atan2(pos.y - center.y, pos.x - center.x);
+}
+
+void TapeWheelDisplay::addListener(Listener* listener)
+{
+    listeners.add(listener);
+}
+
+void TapeWheelDisplay::removeListener(Listener* listener)
+{
+    listeners.remove(listener);
 }

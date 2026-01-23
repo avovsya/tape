@@ -61,7 +61,7 @@ Then open `build_ios/TapeVST.xcodeproj` in Xcode and build for device.
 
 | Parameter | Range | Default | Description |
 |-----------|-------|---------|-------------|
-| sliceCount | 1,4,8,16,32 | 4 | Number of slices |
+| sliceCount | 1,4,8,16,32 | 1 | Number of slices |
 | mix | 0.0-1.0 | 0.5 | Input/Output mix |
 | continuousRecording | on/off | off | Loop recording mode |
 | recordingLength | 1,2,4,8,16,32 | 4 | Bars to record |

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <JuceHeader.h>
 #include "PluginProcessor.h"
 #include "TapeWheelDisplay.h"
@@ -14,9 +15,9 @@
  * TapeVSTAudioProcessorEditor - Main editor for Tape VST.
  *
  * UI featuring:
- * - Tape wheel for scrubbing
- * - Waveform display with slice markers
- * - Transport and recording controls
+ * - Tape wheel for scrubbing (TP-7 style)
+ * - Waveform display with playhead
+ * - Transport controls (Record, Play)
  * - Mix slider
  */
 class TapeVSTAudioProcessorEditor : public juce::AudioProcessorEditor,
@@ -38,11 +39,10 @@ public:
     // Timer
     void timerCallback() override;
 
-    // TapeWheelDisplay::Listener
-    void wheelPositionChanged(float position) override;
-    void wheelVelocityChanged(float velocity) override;
-    void wheelPlaybackStarted() override;
-    void wheelPlaybackStopped() override;
+    // TapeWheelDisplay::Listener (new delta-based interface)
+    void wheelScrubDelta(int64_t deltaSamples) override;
+    void wheelInteractionStarted() override;
+    void wheelInteractionEnded() override;
 
     // WaveformDisplay::Listener
     void sliceClicked(int sliceIndex) override;
@@ -53,7 +53,7 @@ public:
 
     // TransportControls::Listener
     void recordButtonClicked(bool isRecording) override;
-    void continuousRecordingChanged(bool continuous) override;
+    void playButtonClicked(bool isPlaying) override;
 
     // State
     EditorStateManager editorStateManager;
@@ -68,9 +68,6 @@ private:
     void onNewRecordingAvailable();
 
     TapeVSTAudioProcessor& audioProcessor;
-
-    // Playback state
-    bool motorPlaybackActive = false;
 
     // UI Components
     TapeWheelDisplay tapeWheel;

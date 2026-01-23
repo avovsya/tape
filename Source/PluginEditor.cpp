@@ -69,9 +69,9 @@ void TapeVSTAudioProcessorEditor::setupUI()
     // Recording length controls
     addAndMakeVisible(recordingLengthControls);
 
-    // Slice controls
-    addAndMakeVisible(sliceControls);
-    sliceControls.addListener(this);
+    // Slice controls (hidden for now, may use for trimming later)
+    // addAndMakeVisible(sliceControls);
+    // sliceControls.addListener(this);
 
     // Mix slider
     mixSlider.setSliderStyle(juce::Slider::LinearHorizontal);
@@ -130,15 +130,16 @@ void TapeVSTAudioProcessorEditor::resized()
     auto waveformBounds = LayoutManager::getWaveformBounds(bounds);
     waveformDisplay.setBounds(waveformBounds);
 
-    // Controls
+    // Controls - simplified layout without slice controls
     auto controlsBounds = LayoutManager::getControlsBounds(bounds);
-    auto transportBounds = controlsBounds.removeFromLeft(120);
+    auto transportBounds = controlsBounds.removeFromLeft(160);  // Wider for Play button
     transportControls.setBounds(transportBounds);
 
     auto recordingLengthBounds = controlsBounds.removeFromLeft(200);
     recordingLengthControls.setBounds(recordingLengthBounds);
 
-    sliceControls.setBounds(controlsBounds);
+    // Slice controls hidden
+    // sliceControls.setBounds(controlsBounds);
 }
 
 void TapeVSTAudioProcessorEditor::timerCallback()
@@ -154,7 +155,7 @@ void TapeVSTAudioProcessorEditor::timerCallback()
         bpmLabel.setText("-- BPM", juce::dontSendNotification);
     }
 
-    // Update playhead
+    // Update playhead position
     updatePlayheadPosition();
 
     // Check for new recording
@@ -166,28 +167,31 @@ void TapeVSTAudioProcessorEditor::timerCallback()
 
 void TapeVSTAudioProcessorEditor::updatePlayheadPosition()
 {
-    // When motor playback is active, the wheel drives the position
-    // Position updates flow: wheel → wheelPositionChanged → PlaybackEngine & waveform
-    // So we don't need to read back from PlaybackEngine
+    // Read from single source of truth
+    float position = audioProcessor.getPlaybackEngine().getNormalizedPosition();
 
-    if (!motorPlaybackActive && !tapeWheel.isScrubbing())
+    // Update waveform display
+    waveformDisplay.setPlayheadPosition(position);
+
+    // Update wheel visual (only when not interacting)
+    if (!tapeWheel.isUserInteracting() && !tapeWheel.isInMomentumPhase())
     {
-        // When not in motor mode and not scrubbing, sync from PlaybackEngine
-        // (for slice playback or other external position changes)
-        float position = audioProcessor.getPlaybackEngine().getCurrentPlayheadPosition();
-        tapeWheel.setPlayheadPosition(position);
-        waveformDisplay.setPlayheadPosition(position);
+        int64_t markerSample = audioProcessor.getPlaybackEngine().getMarkerSample();
+        tapeWheel.setMarkerSample(markerSample);
     }
+
+    // Also update display position for percentage
+    tapeWheel.setDisplayPosition(position);
 }
 
 void TapeVSTAudioProcessorEditor::onNewRecordingAvailable()
 {
-    // Recalculate slices
-    int sliceCount = audioProcessor.getParameterManager().getSliceCount();
+    // Recalculate slices (default to 1 slice = entire buffer)
+    int sliceCount = 1;  // Simplified: always 1 slice
     int recordingLength = audioProcessor.getRecordingEngine().getRecordingLengthInSamples();
     audioProcessor.getSliceManager().calculateSliceMarkers(recordingLength, sliceCount);
 
-    // Update wheel slice markers and recording info for physics calculations
+    // Update wheel with recording info
     auto markers = audioProcessor.getSliceManager().getSliceMarkers();
     tapeWheel.setSliceMarkers(markers, recordingLength);
     tapeWheel.setRecordingLength(recordingLength);
@@ -196,39 +200,32 @@ void TapeVSTAudioProcessorEditor::onNewRecordingAvailable()
     waveformDisplay.updateWaveform();
 }
 
-// TapeWheelDisplay::Listener
-void TapeVSTAudioProcessorEditor::wheelPositionChanged(float position)
+// === TapeWheelDisplay::Listener (delta-based) ===
+
+void TapeVSTAudioProcessorEditor::wheelScrubDelta(int64_t deltaSamples)
 {
-    // Wheel position IS the playback position - they are tightly coupled
-    // Update PlaybackEngine and waveform display
-    audioProcessor.getPlaybackEngine().setScrubPosition(position);
-    waveformDisplay.setPlayheadPosition(position);
+    // Forward delta to PlaybackEngine (atomic operation)
+    audioProcessor.getPlaybackEngine().scrubByDelta(deltaSamples);
 }
 
-void TapeVSTAudioProcessorEditor::wheelVelocityChanged(float velocity)
+void TapeVSTAudioProcessorEditor::wheelInteractionStarted()
 {
-    // Update scrub velocity for audio playback
-    audioProcessor.getPlaybackEngine().updateScrubVelocity(velocity);
+    // Pause motor advancement (audio continues from current position)
+    audioProcessor.getPlaybackEngine().pauseMotor();
 }
 
-void TapeVSTAudioProcessorEditor::wheelPlaybackStarted()
+void TapeVSTAudioProcessorEditor::wheelInteractionEnded()
 {
-    // Start scrub playback mode
-    audioProcessor.getPlaybackEngine().startScrubPlayback();
+    // Resume motor if it was enabled
+    audioProcessor.getPlaybackEngine().resumeMotor();
 }
 
-void TapeVSTAudioProcessorEditor::wheelPlaybackStopped()
-{
-    // Stop scrub playback mode (only if motor is not running)
-    if (!motorPlaybackActive)
-    {
-        audioProcessor.getPlaybackEngine().stopScrubPlayback();
-    }
-}
+// === WaveformDisplay::Listener ===
 
-// WaveformDisplay::Listener
 void TapeVSTAudioProcessorEditor::sliceClicked(int sliceIndex)
 {
+    // Simplified: clicking waveform could seek to position
+    // For now, keep legacy slice playback behavior
     auto& sliceManager = audioProcessor.getSliceManager();
     int startSample = sliceManager.getSliceStartSample(sliceIndex);
     int endSample = sliceManager.getSliceEndSample(sliceIndex);
@@ -241,9 +238,11 @@ void TapeVSTAudioProcessorEditor::sliceClicked(int sliceIndex)
 void TapeVSTAudioProcessorEditor::markerDragged(int markerIndex, int newPosition)
 {
     // Marker position already updated via SliceManager
+    juce::ignoreUnused(markerIndex, newPosition);
 }
 
-// SliceControls::Listener
+// === SliceControls::Listener ===
+
 void TapeVSTAudioProcessorEditor::sliceCountChanged(int newCount)
 {
     int recordingLength = audioProcessor.getRecordingEngine().getRecordingLengthInSamples();
@@ -253,7 +252,8 @@ void TapeVSTAudioProcessorEditor::sliceCountChanged(int newCount)
     tapeWheel.setSliceMarkers(markers, recordingLength);
 }
 
-// TransportControls::Listener
+// === TransportControls::Listener ===
+
 void TapeVSTAudioProcessorEditor::recordButtonClicked(bool isRecording)
 {
     if (isRecording)
@@ -274,11 +274,12 @@ void TapeVSTAudioProcessorEditor::recordButtonClicked(bool isRecording)
     }
 }
 
-void TapeVSTAudioProcessorEditor::continuousRecordingChanged(bool continuous)
+void TapeVSTAudioProcessorEditor::playButtonClicked(bool isPlaying)
 {
-    // Continuous recording parameter is managed by TransportControls via APVTS
-    juce::ignoreUnused(continuous);
+    setMotorPlayback(isPlaying);
 }
+
+// === Keyboard Handling ===
 
 bool TapeVSTAudioProcessorEditor::keyPressed(const juce::KeyPress& key)
 {
@@ -294,7 +295,8 @@ bool TapeVSTAudioProcessorEditor::keyPressed(const juce::KeyPress& key)
 
 void TapeVSTAudioProcessorEditor::toggleMotorPlayback()
 {
-    setMotorPlayback(!motorPlaybackActive);
+    bool currentState = audioProcessor.getPlaybackEngine().isMotorEnabled();
+    setMotorPlayback(!currentState);
 }
 
 void TapeVSTAudioProcessorEditor::setMotorPlayback(bool enabled)
@@ -303,18 +305,12 @@ void TapeVSTAudioProcessorEditor::setMotorPlayback(bool enabled)
     if (enabled && audioProcessor.getRecordingEngine().getRecordingLengthInSamples() <= 0)
         return;
 
-    motorPlaybackActive = enabled;
+    // Update PlaybackEngine
+    audioProcessor.getPlaybackEngine().setMotorEnabled(enabled);
 
-    // Enable/disable motor on tape wheel
+    // Update wheel visual motor state
     tapeWheel.setMotorEnabled(enabled);
 
-    // Start/stop scrub mode in PlaybackEngine
-    if (enabled)
-    {
-        audioProcessor.getPlaybackEngine().startScrubPlayback();
-    }
-    else
-    {
-        audioProcessor.getPlaybackEngine().stopScrubPlayback();
-    }
+    // Update transport button state
+    transportControls.setPlayButtonState(enabled);
 }

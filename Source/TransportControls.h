@@ -3,9 +3,12 @@
 #include <JuceHeader.h>
 #include "ParameterManager.h"
 
-//==============================================================================
 /**
- * TransportControls - Component for recording and transport functionality
+ * TransportControls - Component for recording and playback transport.
+ *
+ * Features:
+ * - Record button (arm/recording states)
+ * - Play button (motor playback toggle)
  */
 class TransportControls : public juce::Component
 {
@@ -24,39 +27,46 @@ public:
     public:
         virtual ~Listener() = default;
         virtual void recordButtonClicked(bool isRecording) = 0;
-        virtual void continuousRecordingChanged(bool continuous) = 0;
+        virtual void playButtonClicked(bool isPlaying) = 0;
     };
 
     TransportControls(ParameterManager& paramManager);
     ~TransportControls() override = default;
 
-    //==============================================================================
     void paint(juce::Graphics& g) override;
     void resized() override;
 
-    //==============================================================================
+    // Record state
     void setRecordState(RecordState newState);
     RecordState getRecordState() const { return currentRecordState; }
 
+    // Play state
+    void setPlayButtonState(bool isPlaying);
+    bool isPlaying() const { return playButtonActive; }
+
+    // Listeners
     void addListener(Listener* listener) { listeners.add(listener); }
     void removeListener(Listener* listener) { listeners.remove(listener); }
 
+    // Button access
     juce::TextButton& getRecordButton() { return recordButton; }
-    juce::ToggleButton& getContinuousRecordingButton() { return continuousRecordingButton; }
+    juce::TextButton& getPlayButton() { return playButton; }
 
 private:
     ParameterManager& parameterManager;
 
     juce::TextButton recordButton;
-    juce::ToggleButton continuousRecordingButton;
-    RecordState currentRecordState = RecordState::Inactive;
+    juce::TextButton playButton;
 
-    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> continuousAttachment;
+    RecordState currentRecordState = RecordState::Inactive;
+    bool playButtonActive = false;
 
     juce::ListenerList<Listener> listeners;
 
-    void drawTransportButton(juce::Graphics& g, juce::Rectangle<int> bounds);
+    void drawRecordButton(juce::Graphics& g, juce::Rectangle<int> bounds);
+    void drawPlayButton(juce::Graphics& g, juce::Rectangle<int> bounds);
     void onRecordButtonClicked();
+    void onPlayButtonClicked();
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(TransportControls)
 };

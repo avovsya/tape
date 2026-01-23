@@ -46,6 +46,6 @@ private:
     juce::ListenerList<Listener> listeners;
 
     std::vector<int> cachedMarkers;
-    int cachedSliceCount = 4;
+    int cachedSliceCount = 1;  // Default to 1 slice
     bool recalculationBlocked = false;
 };

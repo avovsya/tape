@@ -1,3 +1,4 @@
+#include <cstdint>
 #include "PlaybackEngine.h"
 
 PlaybackEngine::PlaybackEngine(RecordingEngine& recordingEngineRef)
@@ -17,16 +18,30 @@ void PlaybackEngine::prepareToPlay(double sampleRate, int samplesPerBlock)
     previewBuffer.setSize(2, samplesPerBlock);
     previewBuffer.clear();
 
+    // Reset marker and motor state
+    playbackMarkerSample.store(0);
+    motorEnabled.store(false);
+    motorPaused.store(false);
+    motorSpeed.store(1.0f);
+
+    // Reset audio quality state
+    smoothedVelocity = 0.0f;
+    smoothedGain = 1.0f;
+    lastVelocitySign = 1.0f;
+    crossfadeSamplesTotal = 0;
+    crossfadeSamplesRemaining = 0;
+    motorEnvelopeGain = 0.0f;
+    motorWasEnabled = false;
+
+    // Legacy state reset
     playbackPosition.store(0);
     playbackStartSample.store(0);
     playbackEndSample.store(0);
     playbackVelocity.store(1.0f);
     playbackPitchRatio.store(1.0f);
     isPlayingPreview.store(false);
-
     currentPlayheadPosition.store(0.0f);
     playheadActive.store(false);
-
     scrubActive.store(false);
     scrubVelocity.store(0.0f);
     scrubPosition.store(0.0f);
@@ -39,6 +54,339 @@ void PlaybackEngine::releaseResources()
 
     previewBuffer.clear();
 }
+
+// === SINGLE SOURCE OF TRUTH: Marker Position ===
+
+float PlaybackEngine::getNormalizedPosition() const
+{
+    int recordingLength = recordingEngine.getRecordingLengthInSamples();
+    if (recordingLength <= 0)
+        return 0.0f;
+
+    int64_t marker = playbackMarkerSample.load(std::memory_order_relaxed);
+    int wrappedPos = wrapMarkerToBuffer(marker, recordingLength);
+    return static_cast<float>(wrappedPos) / static_cast<float>(recordingLength);
+}
+
+int64_t PlaybackEngine::getMarkerSample() const
+{
+    return playbackMarkerSample.load(std::memory_order_relaxed);
+}
+
+void PlaybackEngine::scrubByDelta(int64_t deltaSamples)
+{
+    // Atomic read-modify-write to prevent race conditions
+    playbackMarkerSample.fetch_add(deltaSamples, std::memory_order_relaxed);
+
+    // Update legacy state for compatibility
+    float newPos = getNormalizedPosition();
+    scrubPosition.store(newPos);
+    currentPlayheadPosition.store(newPos);
+}
+
+void PlaybackEngine::setMarkerSample(int64_t samplePosition)
+{
+    playbackMarkerSample.store(samplePosition, std::memory_order_relaxed);
+
+    // Update legacy state
+    float newPos = getNormalizedPosition();
+    scrubPosition.store(newPos);
+    currentPlayheadPosition.store(newPos);
+}
+
+int PlaybackEngine::wrapMarkerToBuffer(int64_t marker, int bufferLength) const
+{
+    if (bufferLength <= 0)
+        return 0;
+
+    // Handle negative values correctly
+    int64_t wrapped = marker % bufferLength;
+    if (wrapped < 0)
+        wrapped += bufferLength;
+
+    return static_cast<int>(wrapped);
+}
+
+// === MOTOR PLAYBACK ===
+
+void PlaybackEngine::setMotorEnabled(bool enabled)
+{
+    motorEnabled.store(enabled, std::memory_order_relaxed);
+
+    // Legacy compatibility
+    scrubActive.store(enabled);
+    playheadActive.store(enabled);
+}
+
+bool PlaybackEngine::isMotorEnabled() const
+{
+    return motorEnabled.load(std::memory_order_relaxed);
+}
+
+void PlaybackEngine::setMotorSpeed(float speedMultiplier)
+{
+    motorSpeed.store(juce::jlimit(0.0f, 4.0f, speedMultiplier), std::memory_order_relaxed);
+}
+
+float PlaybackEngine::getMotorSpeed() const
+{
+    return motorSpeed.load(std::memory_order_relaxed);
+}
+
+void PlaybackEngine::pauseMotor()
+{
+    motorPaused.store(true, std::memory_order_relaxed);
+}
+
+void PlaybackEngine::resumeMotor()
+{
+    motorPaused.store(false, std::memory_order_relaxed);
+}
+
+bool PlaybackEngine::isMotorPaused() const
+{
+    return motorPaused.load(std::memory_order_relaxed);
+}
+
+// === AUDIO PROCESSING ===
+
+void PlaybackEngine::processPlayback(juce::AudioBuffer<float>& buffer)
+{
+    // Process motor/scrub playback (new system)
+    bool motor = motorEnabled.load(std::memory_order_relaxed);
+    bool paused = motorPaused.load(std::memory_order_relaxed);
+
+    if (motor || scrubActive.load())
+    {
+        processMotorPlayback(buffer);
+    }
+
+    // Process legacy slice playback if active
+    if (isPlayingPreview.load() && positionMapper)
+    {
+        processSlicePlayback(buffer);
+    }
+}
+
+void PlaybackEngine::processMotorPlayback(juce::AudioBuffer<float>& buffer)
+{
+    int recordingLength = recordingEngine.getRecordingLengthInSamples();
+    if (recordingLength <= 0)
+        return;
+
+    int numSamples = buffer.getNumSamples();
+    int numChannels = juce::jmin(buffer.getNumChannels(),
+                                  recordingEngine.getRecordingBuffer().getNumChannels());
+
+    // Read atomic state at start of buffer
+    int64_t marker = playbackMarkerSample.load(std::memory_order_relaxed);
+    bool motor = motorEnabled.load(std::memory_order_relaxed);
+    bool paused = motorPaused.load(std::memory_order_relaxed);
+    float speed = motorSpeed.load(std::memory_order_relaxed);
+
+    // Calculate target velocity (samples per second)
+    float targetVelocity = 0.0f;
+    if (motor && !paused)
+    {
+        targetVelocity = static_cast<float>(currentSampleRate) * speed;
+    }
+
+    // Also consider legacy scrub velocity
+    float legacyScrubVel = scrubVelocity.load(std::memory_order_relaxed);
+    if (std::abs(legacyScrubVel) > 1.0f)
+    {
+        targetVelocity = legacyScrubVel;
+    }
+
+    // Calculate smoothing coefficients
+    float velSmoothCoeff = 1.0f - std::exp(-1.0f / (VELOCITY_SMOOTHING_MS * 0.001f * static_cast<float>(currentSampleRate)));
+    float gainSmoothCoeff = 1.0f - std::exp(-1.0f / (GAIN_SMOOTHING_MS * 0.001f * static_cast<float>(currentSampleRate)));
+
+    // Motor envelope (fade in/out on enable/disable)
+    float targetMotorEnvelope = (motor && !paused) ? 1.0f : 0.0f;
+
+    // Check for direction change (sign of velocity crosses zero)
+    float currentVelocitySign = (targetVelocity >= 0.0f) ? 1.0f : -1.0f;
+    bool directionChanged = (currentVelocitySign != lastVelocitySign) &&
+                            (std::abs(smoothedVelocity) > static_cast<float>(currentSampleRate) * 0.01f);
+
+    if (directionChanged && crossfadeSamplesRemaining <= 0)
+    {
+        // Start direction change crossfade
+        crossfadeSamplesTotal = static_cast<int>(CROSSFADE_MS * 0.001f * currentSampleRate);
+        crossfadeSamplesRemaining = crossfadeSamplesTotal;
+        preReversalMarker = marker;
+    }
+    lastVelocitySign = currentVelocitySign;
+
+    const auto& recordingBuffer = recordingEngine.getRecordingBuffer();
+
+    for (int i = 0; i < numSamples; ++i)
+    {
+        // Smooth velocity
+        smoothedVelocity += (targetVelocity - smoothedVelocity) * velSmoothCoeff;
+
+        // Smooth motor envelope
+        motorEnvelopeGain += (targetMotorEnvelope - motorEnvelopeGain) * gainSmoothCoeff;
+
+        // Calculate target gain based on speed ratio (quieter at slow speeds)
+        float absVelocity = std::abs(smoothedVelocity);
+        float targetGain = juce::jmin(1.0f, absVelocity / static_cast<float>(currentSampleRate));
+        smoothedGain += (targetGain - smoothedGain) * gainSmoothCoeff;
+
+        // Skip audio output if velocity is essentially zero
+        if (absVelocity < 1.0f)
+            continue;
+
+        // Calculate position increment per sample
+        float samplesPerOutputSample = smoothedVelocity / static_cast<float>(currentSampleRate);
+
+        // Current read position
+        float readPos = static_cast<float>(wrapMarkerToBuffer(marker, recordingLength));
+        readPos += static_cast<float>(i) * samplesPerOutputSample;
+
+        // Handle direction change crossfade
+        float crossfadeMix = 1.0f;
+        float preReversalSample = 0.0f;
+
+        if (crossfadeSamplesRemaining > 0)
+        {
+            crossfadeMix = 1.0f - (static_cast<float>(crossfadeSamplesRemaining) /
+                                   static_cast<float>(crossfadeSamplesTotal));
+
+            // Read from pre-reversal position (fading out)
+            float preRevPos = static_cast<float>(wrapMarkerToBuffer(preReversalMarker, recordingLength));
+            // Continue in old direction
+            float oldDirection = (lastVelocitySign < 0) ? 1.0f : -1.0f;  // Opposite of new direction
+            preRevPos += static_cast<float>(crossfadeSamplesTotal - crossfadeSamplesRemaining) *
+                         oldDirection * std::abs(samplesPerOutputSample);
+
+            crossfadeSamplesRemaining--;
+        }
+
+        for (int channel = 0; channel < numChannels; ++channel)
+        {
+            auto* outputData = buffer.getWritePointer(channel);
+
+            // Read current position sample with Hermite interpolation
+            float wrappedPos = std::fmod(readPos, static_cast<float>(recordingLength));
+            if (wrappedPos < 0.0f)
+                wrappedPos += static_cast<float>(recordingLength);
+
+            float sample = AudioUtilities::readSampleHermite(
+                recordingBuffer, channel, wrappedPos, recordingLength);
+
+            // Apply crossfade if active
+            if (crossfadeSamplesRemaining > 0 || crossfadeMix < 1.0f)
+            {
+                float preRevWrapped = std::fmod(readPos - samplesPerOutputSample * 2.0f,
+                                                static_cast<float>(recordingLength));
+                if (preRevWrapped < 0.0f)
+                    preRevWrapped += static_cast<float>(recordingLength);
+
+                float oldSample = AudioUtilities::readSampleHermite(
+                    recordingBuffer, channel, preRevWrapped, recordingLength);
+
+                sample = oldSample * (1.0f - crossfadeMix) + sample * crossfadeMix;
+            }
+
+            // Apply gain and motor envelope
+            float finalGain = smoothedGain * motorEnvelopeGain;
+            outputData[i] += sample * finalGain;
+        }
+    }
+
+    // Advance marker based on velocity
+    if (std::abs(smoothedVelocity) > 1.0f)
+    {
+        int64_t advancement = static_cast<int64_t>(smoothedVelocity / static_cast<float>(currentSampleRate) *
+                                                    static_cast<float>(numSamples));
+        playbackMarkerSample.fetch_add(advancement, std::memory_order_relaxed);
+    }
+    else if (motor && !paused)
+    {
+        // Motor running at normal speed
+        int64_t advancement = static_cast<int64_t>(static_cast<float>(numSamples) * speed);
+        playbackMarkerSample.fetch_add(advancement, std::memory_order_relaxed);
+    }
+
+    // Update legacy position state
+    float newPos = getNormalizedPosition();
+    currentPlayheadPosition.store(newPos, std::memory_order_relaxed);
+    scrubPosition.store(newPos, std::memory_order_relaxed);
+
+    motorWasEnabled = motor;
+}
+
+void PlaybackEngine::processSlicePlayback(juce::AudioBuffer<float>& buffer)
+{
+    // Legacy slice playback implementation (unchanged from original)
+    if (!isPlayingPreview.load() || !positionMapper)
+        return;
+
+    juce::ScopedLock lock(previewBufferLock);
+
+    auto logicalPos = playbackPosition.load();
+    auto startSample = playbackStartSample.load();
+    auto endSample = playbackEndSample.load();
+    int bufferSize = recordingEngine.getRecordingBuffer().getNumSamples();
+    float velocityGain = playbackVelocity.load();
+    float pitchRatio = playbackPitchRatio.load();
+
+    int sliceLength = endSample - startSample;
+    if (sliceLength <= 0)
+    {
+        stopSamplePlayback();
+        return;
+    }
+
+    float physicalPos = positionMapper->mapLogicalToPhysical(logicalPos, startSample, endSample);
+    int relativePos = positionMapper->getRelativePosition(logicalPos, physicalPos, startSample, endSample);
+
+    int maxSamplesToPlay = calculateSamplesToPlay(bufferSize, startSample, endSample, relativePos);
+    auto samplesToPlay = juce::jmin(buffer.getNumSamples(), juce::jmax(0, maxSamplesToPlay));
+
+    if (samplesToPlay > 0)
+    {
+        for (int channel = 0; channel < juce::jmin(buffer.getNumChannels(),
+                                                    recordingEngine.getRecordingBuffer().getNumChannels()); ++channel)
+        {
+            auto* outputData = buffer.getWritePointer(channel);
+
+            for (int sample = 0; sample < samplesToPlay; ++sample)
+            {
+                float sampleIncrement = positionMapper->getLogicalIncrement(sliceLength, pitchRatio);
+                float sampleLogicalPos = logicalPos + (sample * sampleIncrement);
+                float samplePhysicalPos = positionMapper->mapLogicalToPhysical(sampleLogicalPos, startSample, endSample);
+                float sourcePos = samplePhysicalPos - static_cast<float>(startSample);
+
+                float interpolatedSample = AudioUtilities::readPitchShiftedSample(
+                    recordingEngine.getRecordingBuffer(), channel, startSample, sourcePos, bufferSize);
+
+                outputData[sample] += interpolatedSample * velocityGain;
+            }
+        }
+
+        float sampleIncrement = positionMapper->getLogicalIncrement(sliceLength, pitchRatio);
+        float newLogicalPos = logicalPos + (samplesToPlay * sampleIncrement);
+        playbackPosition.store(newLogicalPos);
+
+        float displayPos = positionMapper->getDisplayPosition(newLogicalPos);
+        currentPlayheadPosition.store(displayPos);
+        playheadActive.store(true);
+
+        if (!positionMapper->shouldContinue(newLogicalPos))
+        {
+            stopSamplePlayback();
+        }
+    }
+    else
+    {
+        stopSamplePlayback();
+    }
+}
+
+// === LEGACY METHODS (kept for compatibility) ===
 
 void PlaybackEngine::startSamplePlayback(const juce::AudioBuffer<float>& sampleBuffer)
 {
@@ -56,7 +404,9 @@ void PlaybackEngine::startSamplePlayback(const juce::AudioBuffer<float>& sampleB
     playheadActive.store(false);
 }
 
-void PlaybackEngine::startSlicePlaybackFromRecordingBuffer(int startSample, int endSample, float velocity, float pitchRatio, PlaybackDirection direction)
+void PlaybackEngine::startSlicePlaybackFromRecordingBuffer(int startSample, int endSample,
+                                                           float velocity, float pitchRatio,
+                                                           PlaybackDirection direction)
 {
     juce::ScopedLock lock(previewBufferLock);
 
@@ -125,162 +475,33 @@ void PlaybackEngine::stopScrubPlayback()
 
 bool PlaybackEngine::isScrubbing() const
 {
-    return scrubActive.load();
+    return scrubActive.load() || motorEnabled.load();
 }
 
 void PlaybackEngine::setScrubPosition(float normalizedPosition)
 {
-    scrubPosition.store(juce::jlimit(0.0f, 1.0f, normalizedPosition));
-    currentPlayheadPosition.store(scrubPosition.load());
-}
+    normalizedPosition = juce::jlimit(0.0f, 1.0f, normalizedPosition);
+    scrubPosition.store(normalizedPosition);
+    currentPlayheadPosition.store(normalizedPosition);
 
-void PlaybackEngine::processScrubPlayback(juce::AudioBuffer<float>& buffer)
-{
-    if (!scrubActive.load())
-        return;
-
+    // Update marker to match
     int recordingLength = recordingEngine.getRecordingLengthInSamples();
-    if (recordingLength <= 0)
-        return;
-
-    // Velocity is now in samples/second from TapeWheelDisplay
-    float velocity = scrubVelocity.load();
-    float currentPos = scrubPosition.load();  // Normalized 0.0-1.0
-
-    // If velocity is essentially zero, don't play audio
-    if (std::abs(velocity) < 1.0f)
-        return;
-
-    int numSamples = buffer.getNumSamples();
-    int numChannels = juce::jmin(buffer.getNumChannels(), recordingEngine.getRecordingBuffer().getNumChannels());
-
-    // Calculate position increment per output sample
-    // velocity is in samples/second, so divide by sample rate to get samples per output sample
-    float samplesPerOutputSample = velocity / static_cast<float>(currentSampleRate);
-
-    // Convert current normalized position to sample position
-    float currentSamplePos = currentPos * static_cast<float>(recordingLength);
-
-    const auto& recordingBuffer = recordingEngine.getRecordingBuffer();
-
-    for (int channel = 0; channel < numChannels; ++channel)
+    if (recordingLength > 0)
     {
-        auto* outputData = buffer.getWritePointer(channel);
-
-        for (int i = 0; i < numSamples; ++i)
-        {
-            // Calculate source position for this output sample
-            float sourcePos = currentSamplePos + (static_cast<float>(i) * samplesPerOutputSample);
-
-            // Wrap position for looping behavior (fmod handles negative values correctly with adjustment)
-            float wrappedPos = std::fmod(sourcePos, static_cast<float>(recordingLength));
-            if (wrappedPos < 0.0f)
-                wrappedPos += static_cast<float>(recordingLength);
-
-            // Use Hermite interpolation for high-quality scrub audio
-            float interpolatedSample = AudioUtilities::readSampleHermite(
-                recordingBuffer, channel, wrappedPos, recordingLength);
-
-            // Apply velocity-based gain (quieter at slower speeds, max at normal speed)
-            float normalSpeed = static_cast<float>(currentSampleRate);  // 1x = sample rate
-            float speedRatio = std::abs(velocity) / normalSpeed;
-            float gainFactor = juce::jmin(1.0f, speedRatio);
-
-            outputData[i] += interpolatedSample * gainFactor;
-        }
+        int64_t newMarker = static_cast<int64_t>(normalizedPosition * recordingLength);
+        playbackMarkerSample.store(newMarker, std::memory_order_relaxed);
     }
-
-    // Update position for next buffer
-    float totalIncrement = static_cast<float>(numSamples) * samplesPerOutputSample;
-    float newSamplePos = currentSamplePos + totalIncrement;
-
-    // Wrap position for looping
-    newSamplePos = std::fmod(newSamplePos, static_cast<float>(recordingLength));
-    if (newSamplePos < 0.0f)
-        newSamplePos += static_cast<float>(recordingLength);
-
-    // Convert back to normalized position
-    float newPos = newSamplePos / static_cast<float>(recordingLength);
-    scrubPosition.store(newPos);
-    currentPlayheadPosition.store(newPos);
 }
 
-void PlaybackEngine::processPlayback(juce::AudioBuffer<float>& buffer)
+float PlaybackEngine::getCurrentPlayheadPosition() const
 {
-    // Process scrub playback if active
-    if (scrubActive.load())
-    {
-        processScrubPlayback(buffer);
-        return;
-    }
-
-    if (!isPlayingPreview.load() || !positionMapper)
-        return;
-
-    juce::ScopedLock lock(previewBufferLock);
-
-    auto logicalPos = playbackPosition.load();
-    auto startSample = playbackStartSample.load();
-    auto endSample = playbackEndSample.load();
-    int bufferSize = recordingEngine.getRecordingBuffer().getNumSamples();
-    float velocityGain = playbackVelocity.load();
-    float pitchRatio = playbackPitchRatio.load();
-
-    int sliceLength = endSample - startSample;
-    if (sliceLength <= 0)
-    {
-        stopSamplePlayback();
-        return;
-    }
-
-    float physicalPos = positionMapper->mapLogicalToPhysical(logicalPos, startSample, endSample);
-    int relativePos = positionMapper->getRelativePosition(logicalPos, physicalPos, startSample, endSample);
-
-    int maxSamplesToPlay = calculateSamplesToPlay(bufferSize, startSample, endSample, relativePos);
-    auto samplesToPlay = juce::jmin(buffer.getNumSamples(), juce::jmax(0, maxSamplesToPlay));
-
-    if (samplesToPlay > 0)
-    {
-        for (int channel = 0; channel < juce::jmin(buffer.getNumChannels(), recordingEngine.getRecordingBuffer().getNumChannels()); ++channel)
-        {
-            auto* outputData = buffer.getWritePointer(channel);
-
-            for (int sample = 0; sample < samplesToPlay; ++sample)
-            {
-                float sampleIncrement = positionMapper->getLogicalIncrement(sliceLength, pitchRatio);
-                float sampleLogicalPos = logicalPos + (sample * sampleIncrement);
-                float samplePhysicalPos = positionMapper->mapLogicalToPhysical(sampleLogicalPos, startSample, endSample);
-                float sourcePos = samplePhysicalPos - static_cast<float>(startSample);
-
-                float interpolatedSample = AudioUtilities::readPitchShiftedSample(
-                    recordingEngine.getRecordingBuffer(), channel, startSample, sourcePos, bufferSize);
-
-                outputData[sample] += interpolatedSample * velocityGain;
-            }
-        }
-
-        float sampleIncrement = positionMapper->getLogicalIncrement(sliceLength, pitchRatio);
-        float newLogicalPos = logicalPos + (samplesToPlay * sampleIncrement);
-        playbackPosition.store(newLogicalPos);
-
-        float displayPos = positionMapper->getDisplayPosition(newLogicalPos);
-        currentPlayheadPosition.store(displayPos);
-        playheadActive.store(true);
-
-        // Check if playback should continue
-        if (!positionMapper->shouldContinue(newLogicalPos))
-        {
-            stopSamplePlayback();
-        }
-    }
-    else
-    {
-        stopSamplePlayback();
-    }
+    return getNormalizedPosition();
 }
 
-float PlaybackEngine::getCurrentPlayheadPosition() const { return currentPlayheadPosition.load(); }
-bool PlaybackEngine::isPlayheadActive() const { return playheadActive.load(); }
+bool PlaybackEngine::isPlayheadActive() const
+{
+    return playheadActive.load() || motorEnabled.load();
+}
 
 PlaybackDirection PlaybackEngine::getCurrentPlaybackDirection() const
 {
@@ -291,28 +512,57 @@ PlaybackDirection PlaybackEngine::getCurrentPlaybackDirection() const
 
 void PlaybackEngine::setPlayheadPosition(float position)
 {
-    currentPlayheadPosition.store(AudioUtilities::clamp(position, MIN_PLAYHEAD_POSITION, MAX_PLAYHEAD_POSITION));
+    setScrubPosition(position);
 }
 
-void PlaybackEngine::setPlayheadActive(bool active) { playheadActive.store(active); }
+void PlaybackEngine::setPlayheadActive(bool active)
+{
+    playheadActive.store(active);
+}
 
-int PlaybackEngine::getPlaybackPosition() const { return playbackPosition.load(); }
-int PlaybackEngine::getPlaybackStartSample() const { return playbackStartSample.load(); }
-int PlaybackEngine::getPlaybackEndSample() const { return playbackEndSample.load(); }
-float PlaybackEngine::getPlaybackVelocity() const { return playbackVelocity.load(); }
-float PlaybackEngine::getPlaybackPitchRatio() const { return playbackPitchRatio.load(); }
+int PlaybackEngine::getPlaybackPosition() const
+{
+    return static_cast<int>(playbackPosition.load());
+}
+
+int PlaybackEngine::getPlaybackStartSample() const
+{
+    return playbackStartSample.load();
+}
+
+int PlaybackEngine::getPlaybackEndSample() const
+{
+    return playbackEndSample.load();
+}
+
+float PlaybackEngine::getPlaybackVelocity() const
+{
+    return playbackVelocity.load();
+}
+
+float PlaybackEngine::getPlaybackPitchRatio() const
+{
+    return playbackPitchRatio.load();
+}
+
+// === STATE PERSISTENCE ===
 
 void PlaybackEngine::getStateInformation(juce::MemoryBlock& destData)
 {
     juce::MemoryOutputStream stream(destData, true);
 
+    // New marker state
+    stream.writeInt64(playbackMarkerSample.load());
+    stream.writeBool(motorEnabled.load());
+    stream.writeFloat(motorSpeed.load());
+
+    // Legacy state for compatibility
     stream.writeBool(isPlayingPreview.load());
-    stream.writeInt(playbackPosition.load());
+    stream.writeInt(static_cast<int>(playbackPosition.load()));
     stream.writeInt(playbackStartSample.load());
     stream.writeInt(playbackEndSample.load());
     stream.writeFloat(playbackVelocity.load());
     stream.writeFloat(playbackPitchRatio.load());
-
     stream.writeFloat(currentPlayheadPosition.load());
     stream.writeBool(playheadActive.load());
 
@@ -335,13 +585,18 @@ void PlaybackEngine::setStateInformation(const void* data, int sizeInBytes)
 
     juce::MemoryInputStream stream(data, sizeInBytes, false);
 
+    // New marker state
+    playbackMarkerSample.store(stream.readInt64());
+    motorEnabled.store(stream.readBool());
+    motorSpeed.store(stream.readFloat());
+
+    // Legacy state
     isPlayingPreview.store(stream.readBool());
-    playbackPosition.store(stream.readInt());
+    playbackPosition.store(static_cast<float>(stream.readInt()));
     playbackStartSample.store(stream.readInt());
     playbackEndSample.store(stream.readInt());
     playbackVelocity.store(stream.readFloat());
     playbackPitchRatio.store(stream.readFloat());
-
     currentPlayheadPosition.store(stream.readFloat());
     playheadActive.store(stream.readBool());
 
@@ -362,7 +617,6 @@ void PlaybackEngine::setStateInformation(const void* data, int sizeInBytes)
 
 int PlaybackEngine::calculateSamplesToPlay(int bufferSize, int startSample, int endSample, int currentPos) const
 {
-    // Always use Trigger mode - play until end of slice
     int sliceLength = AudioUtilities::calculateSliceLength(startSample, endSample, bufferSize);
     return juce::jmin(currentBlockSize, sliceLength - currentPos);
 }

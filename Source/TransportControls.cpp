@@ -1,6 +1,5 @@
 #include "TransportControls.h"
 
-//==============================================================================
 TransportControls::TransportControls(ParameterManager& paramManager)
     : parameterManager(paramManager)
 {
@@ -13,46 +12,39 @@ TransportControls::TransportControls(ParameterManager& paramManager)
     recordButton.setColour(juce::TextButton::textColourOnId, juce::Colours::transparentBlack);
     addAndMakeVisible(recordButton);
 
-    // Set up continuous recording button
-    continuousRecordingButton.setButtonText("Loop");
-    continuousRecordingButton.setToggleState(false, juce::dontSendNotification);
-    continuousRecordingButton.onClick = [this]()
-    {
-        listeners.call([this](Listener& l) {
-            l.continuousRecordingChanged(continuousRecordingButton.getToggleState());
-        });
-    };
-    addAndMakeVisible(continuousRecordingButton);
-
-    // Attach continuous button to APVTS
-    continuousAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(
-        parameterManager.getAPVTS(),
-        ParameterManager::CONTINUOUS_RECORDING_PARAM_ID,
-        continuousRecordingButton
-    );
+    // Set up play button
+    playButton.setButtonText("");
+    playButton.onClick = [this]() { onPlayButtonClicked(); };
+    playButton.setColour(juce::TextButton::buttonColourId, juce::Colours::transparentBlack);
+    playButton.setColour(juce::TextButton::buttonOnColourId, juce::Colours::transparentBlack);
+    playButton.setColour(juce::TextButton::textColourOffId, juce::Colours::transparentBlack);
+    playButton.setColour(juce::TextButton::textColourOnId, juce::Colours::transparentBlack);
+    addAndMakeVisible(playButton);
 }
 
-//==============================================================================
 void TransportControls::paint(juce::Graphics& g)
 {
-    drawTransportButton(g, recordButton.getBounds());
+    drawRecordButton(g, recordButton.getBounds());
+    drawPlayButton(g, playButton.getBounds());
 }
 
 void TransportControls::resized()
 {
     auto bounds = getLocalBounds();
 
-    // Record button - circular button on the left
+    // Record button - circular button
     auto buttonSize = 39;
     auto recordButtonArea = bounds.removeFromLeft(buttonSize);
     recordButton.setBounds(recordButtonArea.withSizeKeepingCentre(buttonSize, buttonSize));
 
-    // Continuous recording button - to the right of record button
-    auto continuousArea = bounds.removeFromLeft(60);
-    continuousRecordingButton.setBounds(continuousArea.reduced(2));
+    // Small gap
+    bounds.removeFromLeft(8);
+
+    // Play button - circular button
+    auto playButtonArea = bounds.removeFromLeft(buttonSize);
+    playButton.setBounds(playButtonArea.withSizeKeepingCentre(buttonSize, buttonSize));
 }
 
-//==============================================================================
 void TransportControls::setRecordState(RecordState newState)
 {
     if (currentRecordState != newState)
@@ -62,8 +54,16 @@ void TransportControls::setRecordState(RecordState newState)
     }
 }
 
-//==============================================================================
-void TransportControls::drawTransportButton(juce::Graphics& g, juce::Rectangle<int> bounds)
+void TransportControls::setPlayButtonState(bool isPlaying)
+{
+    if (playButtonActive != isPlaying)
+    {
+        playButtonActive = isPlaying;
+        repaint();
+    }
+}
+
+void TransportControls::drawRecordButton(juce::Graphics& g, juce::Rectangle<int> bounds)
 {
     auto buttonBounds = bounds.toFloat();
 
@@ -95,6 +95,62 @@ void TransportControls::drawTransportButton(juce::Graphics& g, juce::Rectangle<i
     g.fillEllipse(symbolBounds);
 }
 
+void TransportControls::drawPlayButton(juce::Graphics& g, juce::Rectangle<int> bounds)
+{
+    auto buttonBounds = bounds.toFloat();
+
+    juce::Colour backgroundColor;
+    juce::Colour symbolColor;
+
+    if (playButtonActive)
+    {
+        // Playing - green background, show pause bars
+        backgroundColor = juce::Colour(0xff00cc66);
+        symbolColor = juce::Colours::white;
+    }
+    else
+    {
+        // Stopped - light background, show play triangle
+        backgroundColor = juce::Colour(0xffe0e0e0);
+        symbolColor = juce::Colour(0xff00cc66);
+    }
+
+    // Draw button background (circle)
+    g.setColour(backgroundColor);
+    g.fillEllipse(buttonBounds);
+
+    auto center = buttonBounds.getCentre();
+    auto size = buttonBounds.getWidth() * 0.35f;
+
+    if (playButtonActive)
+    {
+        // Draw pause bars
+        float barWidth = size * 0.3f;
+        float barHeight = size;
+        float gap = size * 0.3f;
+
+        g.setColour(symbolColor);
+        g.fillRoundedRectangle(center.x - gap / 2 - barWidth, center.y - barHeight / 2,
+                               barWidth, barHeight, 2.0f);
+        g.fillRoundedRectangle(center.x + gap / 2, center.y - barHeight / 2,
+                               barWidth, barHeight, 2.0f);
+    }
+    else
+    {
+        // Draw play triangle
+        juce::Path triangle;
+        float offset = size * 0.1f;  // Slight offset to center visually
+        triangle.addTriangle(
+            center.x - size * 0.4f + offset, center.y - size * 0.5f,
+            center.x - size * 0.4f + offset, center.y + size * 0.5f,
+            center.x + size * 0.6f + offset, center.y
+        );
+
+        g.setColour(symbolColor);
+        g.fillPath(triangle);
+    }
+}
+
 void TransportControls::onRecordButtonClicked()
 {
     switch (currentRecordState)
@@ -112,4 +168,10 @@ void TransportControls::onRecordButtonClicked()
             listeners.call([](Listener& l) { l.recordButtonClicked(false); });
             break;
     }
+}
+
+void TransportControls::onPlayButtonClicked()
+{
+    bool newState = !playButtonActive;
+    listeners.call([newState](Listener& l) { l.playButtonClicked(newState); });
 }
