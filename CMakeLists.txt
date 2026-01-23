@@ -80,6 +80,9 @@ juce_add_plugin(TapeVST
     LAUNCH_STORYBOARD_FILE "${CMAKE_CURRENT_SOURCE_DIR}/Resources/LaunchScreen.storyboard"
     CUSTOM_XCASSETS_FOLDER "${CMAKE_CURRENT_SOURCE_DIR}/Resources/Images.xcassets"
     PLIST_TO_MERGE ${CMAKE_CURRENT_SOURCE_DIR}/Resources/Info.plist
+    # Microphone permission for recording audio
+    MICROPHONE_PERMISSION_ENABLED TRUE
+    MICROPHONE_PERMISSION_TEXT "Tape VST needs microphone access to record audio into the tape buffer."
 )
 
 # Generate JuceHeader.h
