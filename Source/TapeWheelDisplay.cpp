@@ -10,6 +10,15 @@ TapeWheelDisplay::~TapeWheelDisplay()
     stopTimer();
 }
 
+float TapeWheelDisplay::angularVelocityToSamplesPerSecond() const
+{
+    // Convert angular velocity (rad/s) to audio samples per second
+    // Formula: samples/rotation = SECONDS_PER_ROTATION * sampleRate
+    //          samples/second = angular_velocity * samples/rotation / (2 * PI)
+    float samplesPerRotation = SECONDS_PER_ROTATION * static_cast<float>(currentSampleRate);
+    return angularVelocity * samplesPerRotation / juce::MathConstants<float>::twoPi;
+}
+
 void TapeWheelDisplay::paint(juce::Graphics& g)
 {
     auto bounds = getLocalBounds().toFloat().reduced(4.0f);
@@ -121,18 +130,39 @@ void TapeWheelDisplay::drawSpeedDisplay(juce::Graphics& g, juce::Rectangle<float
 {
     // Display current position percentage in center
     g.setColour(juce::Colours::white);
-    g.setFont(juce::Font(14.0f));
+    g.setFont(juce::FontOptions(14.0f));
 
     juce::String posText = juce::String(static_cast<int>(playheadPosition * 100)) + "%";
     g.drawText(posText, bounds, juce::Justification::centred);
 
-    // "SCRUB" label when dragging
-    if (isDragging)
+    // Show scrub indicator and speed when scrubbing
+    if (isDragging || isInMomentum)
     {
+        // Calculate playback speed as a multiple of normal speed
+        // Normal speed = sampleRate samples/second
+        float samplesPerSec = std::abs(angularVelocityToSamplesPerSecond());
+        float speedMultiple = samplesPerSec / static_cast<float>(currentSampleRate);
+
+        juce::String speedText;
+
+        if (angularVelocity > MIN_ANGULAR_VELOCITY)
+            speedText = ">> " + juce::String(speedMultiple, 1) + "x";
+        else if (angularVelocity < -MIN_ANGULAR_VELOCITY)
+            speedText = "<< " + juce::String(speedMultiple, 1) + "x";
+        else
+            speedText = "PAUSED";
+
         g.setColour(juce::Colour(0xff00aaff));
-        g.setFont(juce::Font(10.0f));
-        auto labelBounds = bounds.removeFromBottom(20.0f);
-        g.drawText("SCRUB", labelBounds, juce::Justification::centred);
+        g.setFont(juce::FontOptions(10.0f));
+
+        auto labelBounds = bounds;
+        labelBounds = labelBounds.removeFromBottom(40.0f).removeFromTop(20.0f);
+        g.drawText(speedText, labelBounds, juce::Justification::centred);
+
+        // "SCRUB" label
+        g.setColour(juce::Colour(0xff00aaff).withAlpha(0.7f));
+        auto scrubLabelBounds = bounds.removeFromBottom(20.0f);
+        g.drawText("SCRUB", scrubLabelBounds, juce::Justification::centred);
     }
 }
 
@@ -143,13 +173,19 @@ void TapeWheelDisplay::resized()
 void TapeWheelDisplay::mouseDown(const juce::MouseEvent& event)
 {
     isDragging = true;
+    isInMomentum = false;
     lastDragPosition = event.position;
     lastAngle = getAngleFromPosition(event.position, getLocalBounds().toFloat().getCentre());
-    scrubVelocity = 0.0f;
+    lastDragTime = juce::Time::currentTimeMillis();
+    angularVelocity = 0.0f;
 
     stopTimer();
 
+    // Start the timer for continuous velocity updates during scrub
+    startTimerHz(static_cast<int>(TIMER_HZ));
+
     listeners.call([](Listener& l) { l.scrubStarted(); });
+    notifyVelocityChange();
 }
 
 void TapeWheelDisplay::mouseDrag(const juce::MouseEvent& event)
@@ -160,6 +196,10 @@ void TapeWheelDisplay::mouseDrag(const juce::MouseEvent& event)
     auto center = getLocalBounds().toFloat().getCentre();
     float currentAngle = getAngleFromPosition(event.position, center);
 
+    juce::int64 currentTime = juce::Time::currentTimeMillis();
+    float timeDelta = static_cast<float>(currentTime - lastDragTime) / 1000.0f;
+    if (timeDelta < 0.001f) timeDelta = 0.001f;  // Prevent division by zero
+
     float angleDelta = currentAngle - lastAngle;
 
     // Handle wrap-around
@@ -168,65 +208,140 @@ void TapeWheelDisplay::mouseDrag(const juce::MouseEvent& event)
     else if (angleDelta < -juce::MathConstants<float>::pi)
         angleDelta += juce::MathConstants<float>::twoPi;
 
-    updatePositionFromAngle(angleDelta);
+    // Update wheel visual angle
+    wheelAngle += angleDelta;
 
-    scrubVelocity = angleDelta * SENSITIVITY;
+    // Calculate angular velocity (radians per second)
+    // Positive = clockwise = forward, Negative = counter-clockwise = backward
+    angularVelocity = angleDelta / timeDelta;
+
+    // Clamp angular velocity to reasonable range (about +/- 4 rotations per second)
+    angularVelocity = juce::jlimit(-25.0f, 25.0f, angularVelocity);
+
+    // NOTE: We do NOT calculate position here. PlaybackEngine owns the position.
+    // The wheel only reports velocity, and PlaybackEngine reports position back.
+
     lastAngle = currentAngle;
     lastDragPosition = event.position;
+    lastDragTime = currentTime;
 
+    notifyVelocityChange();
     repaint();
 }
 
-void TapeWheelDisplay::mouseUp(const juce::MouseEvent& event)
+void TapeWheelDisplay::mouseUp(const juce::MouseEvent&)
 {
     isDragging = false;
 
-    // Start momentum timer if there's velocity
-    if (std::abs(scrubVelocity) > MIN_VELOCITY)
+    // Start momentum if there's significant angular velocity
+    if (std::abs(angularVelocity) > MIN_ANGULAR_VELOCITY * 10)
     {
-        startTimerHz(60);
+        isInMomentum = true;
+        // Timer already running from mouseDown
+    }
+    else
+    {
+        // No momentum, stop scrubbing
+        isInMomentum = false;
+        angularVelocity = 0.0f;
+        stopTimer();
+        notifyVelocityChange();
+        listeners.call([](Listener& l) { l.scrubEnded(); });
     }
 
-    listeners.call([](Listener& l) { l.scrubEnded(); });
+    repaint();
 }
 
-void TapeWheelDisplay::mouseWheelMove(const juce::MouseEvent& event, const juce::MouseWheelDetails& wheel)
+void TapeWheelDisplay::mouseWheelMove(const juce::MouseEvent&, const juce::MouseWheelDetails& wheel)
 {
-    float delta = wheel.deltaY * 0.05f;
-    playheadPosition = juce::jlimit(0.0f, 1.0f, playheadPosition + delta);
-    wheelAngle += delta * juce::MathConstants<float>::twoPi;
+    // Mouse wheel provides fine scrub control via velocity impulse
+    float rotationFraction = wheel.deltaY * 0.1f;  // Small increments
 
-    listeners.call([this](Listener& l) { l.scrubPositionChanged(playheadPosition); });
+    // Update wheel visual angle
+    wheelAngle += rotationFraction * juce::MathConstants<float>::twoPi;
+
+    // Provide a velocity impulse for audio scrubbing
+    // Convert rotation to angular velocity (rad/s) - assume wheel scroll takes ~0.1s
+    angularVelocity = rotationFraction * juce::MathConstants<float>::twoPi * 10.0f;
+
+    // Start scrub if not already
+    if (!isDragging && !isInMomentum)
+    {
+        listeners.call([](Listener& l) { l.scrubStarted(); });
+    }
+
+    notifyVelocityChange();
     repaint();
+
+    // Quick decay for mouse wheel - stop scrub after brief moment
+    angularVelocity = 0.0f;
+    notifyVelocityChange();
+    listeners.call([](Listener& l) { l.scrubEnded(); });
 }
 
 void TapeWheelDisplay::timerCallback()
 {
-    if (std::abs(scrubVelocity) < MIN_VELOCITY)
+    if (isDragging)
     {
-        scrubVelocity = 0.0f;
-        stopTimer();
+        // During drag, just notify velocity (already calculated in mouseDrag)
         return;
     }
 
-    // Apply momentum
-    float angleDelta = scrubVelocity / SENSITIVITY;
-    updatePositionFromAngle(angleDelta);
+    if (isInMomentum)
+    {
+        float deltaTime = 1.0f / TIMER_HZ;
 
-    // Apply friction
-    scrubVelocity *= FRICTION;
+        // Check if velocity is below threshold
+        if (std::abs(angularVelocity) < MIN_ANGULAR_VELOCITY)
+        {
+            angularVelocity = 0.0f;
+            isInMomentum = false;
+            stopTimer();
+            notifyVelocityChange();
+            listeners.call([](Listener& l) { l.scrubEnded(); });
+            repaint();
+            return;
+        }
 
-    repaint();
+        // Apply physics: friction and drag
+        // friction = constant decay factor
+        // drag = velocity-dependent resistance
+        angularVelocity *= DEFAULT_WHEEL_FRICTION;
+        angularVelocity -= angularVelocity * DEFAULT_WHEEL_DRAG;
+
+        // Update wheel visual angle based on velocity
+        float angleDelta = angularVelocity * deltaTime;
+        wheelAngle += angleDelta;
+
+        // NOTE: We do NOT calculate position here. PlaybackEngine owns the position.
+        // The wheel only reports velocity, and PlaybackEngine reports position back.
+
+        notifyVelocityChange();
+        repaint();
+    }
+}
+
+void TapeWheelDisplay::updateFromAngularVelocity(float deltaTime)
+{
+    // This helper could be used for updating position from velocity
+    // Currently the logic is inline in timerCallback
 }
 
 void TapeWheelDisplay::setPlayheadPosition(float position)
 {
-    if (!isDragging)
+    // Always accept position updates from PlaybackEngine
+    // The playhead indicator shows where we are in the recording
+    // The wheel visual rotation is independent (driven by angular velocity)
+    playheadPosition = juce::jlimit(0.0f, 1.0f, position);
+
+    // Only sync wheel angle to position when NOT scrubbing
+    // During scrubbing, wheel angle is driven by user input / momentum
+    if (!isDragging && !isInMomentum)
     {
-        playheadPosition = juce::jlimit(0.0f, 1.0f, position);
         wheelAngle = position * juce::MathConstants<float>::twoPi;
-        repaint();
     }
+
+    repaint();
 }
 
 float TapeWheelDisplay::getPlayheadPosition() const
@@ -254,16 +369,11 @@ float TapeWheelDisplay::getAngleFromPosition(juce::Point<float> pos, juce::Point
     return std::atan2(pos.y - center.y, pos.x - center.x);
 }
 
-void TapeWheelDisplay::updatePositionFromAngle(float angleDelta)
+void TapeWheelDisplay::notifyVelocityChange()
 {
-    // Update wheel visual angle
-    wheelAngle += angleDelta;
-
-    // Update playhead position (normalized 0-1)
-    float positionDelta = angleDelta / juce::MathConstants<float>::twoPi;
-    playheadPosition = juce::jlimit(0.0f, 1.0f, playheadPosition + positionDelta);
-
-    listeners.call([this](Listener& l) { l.scrubPositionChanged(playheadPosition); });
+    // Convert angular velocity to samples per second for audio playback
+    float samplesPerSecond = angularVelocityToSamplesPerSecond();
+    listeners.call([samplesPerSecond](Listener& l) { l.scrubVelocityChanged(samplesPerSecond); });
 }
 
 void TapeWheelDisplay::addListener(Listener* listener)

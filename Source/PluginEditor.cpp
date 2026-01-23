@@ -53,6 +53,7 @@ void TapeVSTAudioProcessorEditor::setupUI()
     // Tape wheel
     addAndMakeVisible(tapeWheel);
     tapeWheel.addListener(this);
+    tapeWheel.setSampleRate(audioProcessor.getSampleRate());
 
     // Waveform display
     addAndMakeVisible(waveformDisplay);
@@ -174,9 +175,11 @@ void TapeVSTAudioProcessorEditor::onNewRecordingAvailable()
     int recordingLength = audioProcessor.getRecordingEngine().getRecordingLengthInSamples();
     audioProcessor.getSliceManager().calculateSliceMarkers(recordingLength, sliceCount);
 
-    // Update wheel slice markers
+    // Update wheel slice markers and recording info for physics calculations
     auto markers = audioProcessor.getSliceManager().getSliceMarkers();
     tapeWheel.setSliceMarkers(markers, recordingLength);
+    tapeWheel.setRecordingLength(recordingLength);
+    tapeWheel.setSampleRate(audioProcessor.getSampleRate());
 
     waveformDisplay.updateWaveform();
 }
@@ -184,19 +187,28 @@ void TapeVSTAudioProcessorEditor::onNewRecordingAvailable()
 // TapeWheelDisplay::Listener
 void TapeVSTAudioProcessorEditor::scrubPositionChanged(float position)
 {
-    // Update playback position based on scrub
-    // For now, just update the visual feedback
-    waveformDisplay.setPlayheadPosition(position);
+    // Position is now driven by PlaybackEngine based on velocity
+    // This callback is kept for interface compatibility but position
+    // updates come from PlaybackEngine via updatePlayheadPosition()
+    juce::ignoreUnused(position);
+}
+
+void TapeVSTAudioProcessorEditor::scrubVelocityChanged(float velocity)
+{
+    // Update scrub velocity for audio playback
+    audioProcessor.getPlaybackEngine().updateScrubVelocity(velocity);
 }
 
 void TapeVSTAudioProcessorEditor::scrubStarted()
 {
-    // Could pause normal playback here
+    // Start scrub playback mode
+    audioProcessor.getPlaybackEngine().startScrubPlayback();
 }
 
 void TapeVSTAudioProcessorEditor::scrubEnded()
 {
-    // Could resume normal playback here
+    // Stop scrub playback mode
+    audioProcessor.getPlaybackEngine().stopScrubPlayback();
 }
 
 // WaveformDisplay::Listener

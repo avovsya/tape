@@ -39,6 +39,7 @@ public:
 
     // TapeWheelDisplay::Listener
     void scrubPositionChanged(float position) override;
+    void scrubVelocityChanged(float velocity) override;
     void scrubStarted() override;
     void scrubEnded() override;
 

@@ -173,6 +173,17 @@ float AudioUtilities::linearInterpolate(float sample1, float sample2, float frac
     return sample1 + fraction * (sample2 - sample1);
 }
 
+float AudioUtilities::hermiteInterpolate(float y0, float y1, float y2, float y3, float fraction)
+{
+    // 4-point Hermite (Catmull-Rom) interpolation
+    // Provides ~-40dB stopband attenuation vs ~-13dB for linear
+    float c0 = y1;
+    float c1 = 0.5f * (y2 - y0);
+    float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
+    float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
+    return ((c3 * fraction + c2) * fraction + c1) * fraction + c0;
+}
+
 float AudioUtilities::calculatePitchShiftedPosition(float currentPosition, 
                                                    int sampleIndex, 
                                                    float pitchRatio)
@@ -181,27 +192,56 @@ float AudioUtilities::calculatePitchShiftedPosition(float currentPosition,
     return currentPosition + (sampleIndex * pitchRatio);
 }
 
-float AudioUtilities::readPitchShiftedSample(const juce::AudioBuffer<float>& buffer, 
-                                            int channel, 
-                                            int startPosition, 
-                                            float sourcePosition, 
+float AudioUtilities::readPitchShiftedSample(const juce::AudioBuffer<float>& buffer,
+                                            int channel,
+                                            int startPosition,
+                                            float sourcePosition,
                                             int bufferSize)
 {
     if (channel < 0 || channel >= buffer.getNumChannels())
         return 0.0f;
-    
+
     // Calculate the actual positions in the circular buffer
     int sourceSample = static_cast<int>(sourcePosition);
     float fraction = sourcePosition - sourceSample;
-    
+
     int bufferPos1 = wrapBufferPosition(startPosition + sourceSample, bufferSize);
     int bufferPos2 = wrapBufferPosition(startPosition + sourceSample + 1, bufferSize);
-    
+
     // Linear interpolation for pitch shifting
     float sample1 = buffer.getSample(channel, bufferPos1);
     float sample2 = buffer.getSample(channel, bufferPos2);
-    
+
     return linearInterpolate(sample1, sample2, fraction);
+}
+
+float AudioUtilities::readSampleHermite(const juce::AudioBuffer<float>& buffer,
+                                        int channel,
+                                        float position,
+                                        int bufferLength)
+{
+    if (channel < 0 || channel >= buffer.getNumChannels() || bufferLength <= 0)
+        return 0.0f;
+
+    // Get integer and fractional parts
+    int intPos = static_cast<int>(position);
+    float fraction = position - static_cast<float>(intPos);
+
+    // Get 4 sample positions with wrapping for buffer looping
+    // y0 = sample before, y1 = current, y2 = next, y3 = after next
+    auto getSample = [&](int offset) -> float {
+        int idx = intPos + offset;
+        // Wrap position for looping behavior
+        idx = ((idx % bufferLength) + bufferLength) % bufferLength;
+        return buffer.getSample(channel, idx);
+    };
+
+    float y0 = getSample(-1);
+    float y1 = getSample(0);
+    float y2 = getSample(1);
+    float y3 = getSample(2);
+
+    return hermiteInterpolate(y0, y1, y2, y3, fraction);
 }
 
 //==============================================================================

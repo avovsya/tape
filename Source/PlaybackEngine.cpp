@@ -26,6 +26,10 @@ void PlaybackEngine::prepareToPlay(double sampleRate, int samplesPerBlock)
 
     currentPlayheadPosition.store(0.0f);
     playheadActive.store(false);
+
+    scrubActive.store(false);
+    scrubVelocity.store(0.0f);
+    scrubPosition.store(0.0f);
 }
 
 void PlaybackEngine::releaseResources()
@@ -101,8 +105,115 @@ bool PlaybackEngine::isPlayingSample() const
     return isPlayingPreview.load();
 }
 
+void PlaybackEngine::startScrubPlayback()
+{
+    scrubActive.store(true);
+    scrubVelocity.store(0.0f);
+    playheadActive.store(true);
+}
+
+void PlaybackEngine::updateScrubVelocity(float velocity)
+{
+    scrubVelocity.store(velocity);
+}
+
+void PlaybackEngine::stopScrubPlayback()
+{
+    scrubActive.store(false);
+    scrubVelocity.store(0.0f);
+}
+
+bool PlaybackEngine::isScrubbing() const
+{
+    return scrubActive.load();
+}
+
+void PlaybackEngine::setScrubPosition(float normalizedPosition)
+{
+    scrubPosition.store(juce::jlimit(0.0f, 1.0f, normalizedPosition));
+    currentPlayheadPosition.store(scrubPosition.load());
+}
+
+void PlaybackEngine::processScrubPlayback(juce::AudioBuffer<float>& buffer)
+{
+    if (!scrubActive.load())
+        return;
+
+    int recordingLength = recordingEngine.getRecordingLengthInSamples();
+    if (recordingLength <= 0)
+        return;
+
+    // Velocity is now in samples/second from TapeWheelDisplay
+    float velocity = scrubVelocity.load();
+    float currentPos = scrubPosition.load();  // Normalized 0.0-1.0
+
+    // If velocity is essentially zero, don't play audio
+    if (std::abs(velocity) < 1.0f)
+        return;
+
+    int numSamples = buffer.getNumSamples();
+    int numChannels = juce::jmin(buffer.getNumChannels(), recordingEngine.getRecordingBuffer().getNumChannels());
+
+    // Calculate position increment per output sample
+    // velocity is in samples/second, so divide by sample rate to get samples per output sample
+    float samplesPerOutputSample = velocity / static_cast<float>(currentSampleRate);
+
+    // Convert current normalized position to sample position
+    float currentSamplePos = currentPos * static_cast<float>(recordingLength);
+
+    const auto& recordingBuffer = recordingEngine.getRecordingBuffer();
+
+    for (int channel = 0; channel < numChannels; ++channel)
+    {
+        auto* outputData = buffer.getWritePointer(channel);
+
+        for (int i = 0; i < numSamples; ++i)
+        {
+            // Calculate source position for this output sample
+            float sourcePos = currentSamplePos + (static_cast<float>(i) * samplesPerOutputSample);
+
+            // Wrap position for looping behavior (fmod handles negative values correctly with adjustment)
+            float wrappedPos = std::fmod(sourcePos, static_cast<float>(recordingLength));
+            if (wrappedPos < 0.0f)
+                wrappedPos += static_cast<float>(recordingLength);
+
+            // Use Hermite interpolation for high-quality scrub audio
+            float interpolatedSample = AudioUtilities::readSampleHermite(
+                recordingBuffer, channel, wrappedPos, recordingLength);
+
+            // Apply velocity-based gain (quieter at slower speeds, max at normal speed)
+            float normalSpeed = static_cast<float>(currentSampleRate);  // 1x = sample rate
+            float speedRatio = std::abs(velocity) / normalSpeed;
+            float gainFactor = juce::jmin(1.0f, speedRatio);
+
+            outputData[i] += interpolatedSample * gainFactor;
+        }
+    }
+
+    // Update position for next buffer
+    float totalIncrement = static_cast<float>(numSamples) * samplesPerOutputSample;
+    float newSamplePos = currentSamplePos + totalIncrement;
+
+    // Wrap position for looping
+    newSamplePos = std::fmod(newSamplePos, static_cast<float>(recordingLength));
+    if (newSamplePos < 0.0f)
+        newSamplePos += static_cast<float>(recordingLength);
+
+    // Convert back to normalized position
+    float newPos = newSamplePos / static_cast<float>(recordingLength);
+    scrubPosition.store(newPos);
+    currentPlayheadPosition.store(newPos);
+}
+
 void PlaybackEngine::processPlayback(juce::AudioBuffer<float>& buffer)
 {
+    // Process scrub playback if active
+    if (scrubActive.load())
+    {
+        processScrubPlayback(buffer);
+        return;
+    }
+
     if (!isPlayingPreview.load() || !positionMapper)
         return;
 

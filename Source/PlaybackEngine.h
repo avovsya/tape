@@ -30,6 +30,13 @@ public:
     void stopSamplePlayback();
     bool isPlayingSample() const;
 
+    // Scrub Playback Control
+    void startScrubPlayback();
+    void updateScrubVelocity(float velocity);  // velocity: negative = backward, positive = forward
+    void stopScrubPlayback();
+    bool isScrubbing() const;
+    void setScrubPosition(float normalizedPosition);  // 0.0 to 1.0
+
     // Playback Processing
     void processPlayback(juce::AudioBuffer<float>& buffer);
 
@@ -53,6 +60,7 @@ public:
 
 private:
     int calculateSamplesToPlay(int bufferSize, int startSample, int endSample, int currentPos) const;
+    void processScrubPlayback(juce::AudioBuffer<float>& buffer);
 
     // Dependencies
     RecordingEngine& recordingEngine;
@@ -76,10 +84,18 @@ private:
     std::atomic<float> currentPlayheadPosition{0.0f};
     std::atomic<bool> playheadActive{false};
 
+    // Scrub playback state
+    std::atomic<bool> scrubActive{false};
+    std::atomic<float> scrubVelocity{0.0f};      // Negative = backward, positive = forward
+    std::atomic<float> scrubPosition{0.0f};      // 0.0 to 1.0 normalized position in buffer
+
     static constexpr float MIN_VELOCITY = 0.0f;
     static constexpr float MAX_VELOCITY = 1.0f;
     static constexpr float MIN_PITCH_RATIO = 0.5f;
     static constexpr float MAX_PITCH_RATIO = 2.0f;
     static constexpr float MIN_PLAYHEAD_POSITION = 0.0f;
     static constexpr float MAX_PLAYHEAD_POSITION = 1.0f;
+
+    // Scrub audio quality: 1 full wheel rotation = 1.8 seconds of audio (CDJ/vinyl standard)
+    static constexpr float SECONDS_PER_ROTATION = 1.8f;
 };

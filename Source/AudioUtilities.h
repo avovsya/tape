@@ -125,6 +125,19 @@ public:
      * @return Interpolated sample value
      */
     static float linearInterpolate(float sample1, float sample2, float fraction);
+
+    /**
+     * Performs 4-point Hermite (Catmull-Rom) interpolation for high-quality resampling.
+     * This provides -40dB stopband attenuation vs -13dB for linear interpolation,
+     * significantly reducing metallic artifacts during scrubbing.
+     * @param y0 Sample before the interpolation region
+     * @param y1 First sample of the interpolation region
+     * @param y2 Second sample of the interpolation region
+     * @param y3 Sample after the interpolation region
+     * @param fraction Interpolation fraction (0.0 = y1, 1.0 = y2)
+     * @return Interpolated sample value
+     */
+    static float hermiteInterpolate(float y0, float y1, float y2, float y3, float fraction);
     
     /**
      * Calculates pitch-shifted sample position.
@@ -138,7 +151,7 @@ public:
                                               float pitchRatio);
     
     /**
-     * Reads a sample from a circular buffer with pitch shifting.
+     * Reads a sample from a circular buffer with pitch shifting (linear interpolation).
      * @param buffer The circular buffer
      * @param channel The channel index
      * @param startPosition Start position in the buffer
@@ -146,11 +159,25 @@ public:
      * @param bufferSize Size of the circular buffer
      * @return Interpolated sample value
      */
-    static float readPitchShiftedSample(const juce::AudioBuffer<float>& buffer, 
-                                       int channel, 
-                                       int startPosition, 
-                                       float sourcePosition, 
+    static float readPitchShiftedSample(const juce::AudioBuffer<float>& buffer,
+                                       int channel,
+                                       int startPosition,
+                                       float sourcePosition,
                                        int bufferSize);
+
+    /**
+     * Reads a sample using Hermite interpolation for high-quality scrub playback.
+     * Uses 4 surrounding samples with proper buffer boundary handling.
+     * @param buffer The audio buffer
+     * @param channel The channel index
+     * @param position Fractional position in the buffer
+     * @param bufferLength Total length of valid audio in the buffer
+     * @return Hermite-interpolated sample value
+     */
+    static float readSampleHermite(const juce::AudioBuffer<float>& buffer,
+                                   int channel,
+                                   float position,
+                                   int bufferLength);
     
     //==============================================================================
     // Buffer Position and Wrapping Methods
