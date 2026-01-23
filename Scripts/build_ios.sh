@@ -52,16 +52,27 @@ cmake -G Xcode \
 if [ $? -eq 0 ]; then
     echo ""
     echo "Xcode project generated successfully!"
+
+    # Replace auto-generated Standalone scheme with fixed version that builds both AUv3 and Standalone
+    if [ -f "$PROJECT_ROOT/Resources/XcodeSchemes/TapeVST_Standalone.xcscheme" ]; then
+        echo "Installing fixed Standalone scheme (builds AUv3 + Standalone)..."
+        cp "$PROJECT_ROOT/Resources/XcodeSchemes/TapeVST_Standalone.xcscheme" \
+           "$PROJECT_ROOT/build_ios/TapeVST.xcodeproj/xcshareddata/xcschemes/"
+        echo "Standalone scheme configured to build and embed AUv3"
+    fi
+
     echo ""
     echo "Next Steps:"
     echo "1. Open TapeVST.xcodeproj in Xcode"
     echo "2. Select your iOS device"
-    echo "3. Choose target: TapeVST_Standalone (includes AUv3)"
+    echo "3. Choose scheme: TapeVST_Standalone"
     echo "4. Build and run (Cmd+R)"
+    echo "5. After install, AUv3 will be available in AUM/GarageBand"
     echo ""
-    echo "Available Targets:"
-    echo "  - TapeVST_Standalone - Standalone iOS app (with embedded AUv3)"
-    echo "  - TapeVST_AUv3 - Audio Unit v3 plugin (for debugging)"
+    echo "Scheme: TapeVST_Standalone"
+    echo "  - Builds both Standalone app AND AUv3 extension"
+    echo "  - Runs the Standalone app"
+    echo "  - AUv3 is embedded and registered with iOS"
     echo ""
     echo "Project: $PROJECT_ROOT/build_ios/TapeVST.xcodeproj"
 
