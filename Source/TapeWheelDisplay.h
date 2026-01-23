@@ -8,12 +8,12 @@ class TapeVSTAudioProcessor;
  * TapeWheelDisplay - TP-7/CDJ style rotary jog wheel for tape scrubbing.
  *
  * Features:
- * - Drag to rotate and scrub through audio (plays audio while scrubbing)
+ * - Motorized playback: wheel spins during playback like a tape reel
+ * - User interaction: touch to pause, drag to scrub, release to resume
  * - Fixed rotation-to-time mapping: 1 rotation = 1.8 seconds (CDJ/vinyl standard)
  * - Velocity-based physics with mass, friction, and drag
- * - Momentum physics for realistic jog wheel feel
+ * - Smooth motor takeover with realistic acceleration
  * - Visual slice position indicators
- * - Mouse wheel support for fine control
  */
 class TapeWheelDisplay : public juce::Component, public juce::Timer
 {
@@ -23,10 +23,10 @@ public:
     {
     public:
         virtual ~Listener() = default;
-        virtual void scrubPositionChanged(float position) = 0;
-        virtual void scrubVelocityChanged(float velocity) = 0;  // velocity in samples/second
-        virtual void scrubStarted() {}
-        virtual void scrubEnded() {}
+        virtual void wheelPositionChanged(float position) = 0;  // Called when wheel position changes
+        virtual void wheelVelocityChanged(float velocity) = 0;  // velocity in samples/second
+        virtual void wheelPlaybackStarted() {}
+        virtual void wheelPlaybackStopped() {}
     };
 
     TapeWheelDisplay();
@@ -54,6 +54,12 @@ public:
     bool isScrubbing() const { return isDragging || isInMomentum; }
     float getCurrentVelocity() const { return angularVelocity; }
 
+    // Motor control (for playback)
+    void setMotorEnabled(bool enabled);
+    void setMotorSpeed(float speedMultiplier);  // 1.0 = normal speed, 0.5 = half, 2.0 = double
+    bool isMotorEnabled() const { return motorEnabled; }
+    bool isUserInteracting() const { return isDragging; }
+
     // Listener management
     void addListener(Listener* listener);
     void removeListener(Listener* listener);
@@ -67,7 +73,9 @@ private:
     float getAngleFromPosition(juce::Point<float> pos, juce::Point<float> center);
     void updateFromAngularVelocity(float deltaTime);
     void notifyVelocityChange();
+    void notifyPositionChange();
     float angularVelocityToSamplesPerSecond() const;
+    float wheelAngleToNormalizedPosition() const;
 
     // Visual state
     float wheelAngle = 0.0f;           // Current wheel rotation angle (radians)
@@ -76,6 +84,11 @@ private:
 
     // Physics state
     float angularVelocity = 0.0f;      // Radians per second
+
+    // Motor state (for playback)
+    bool motorEnabled = false;         // Is motor running (playback active)
+    float motorSpeed = 1.0f;           // Speed multiplier (1.0 = normal)
+    float motorTargetVelocity = 0.0f;  // Target angular velocity when motor at full speed
 
     // Interaction state
     bool isDragging = false;
@@ -100,6 +113,11 @@ private:
     static constexpr float DEFAULT_WHEEL_DRAG = 0.02f;    // Velocity-dependent resistance
     static constexpr float MIN_ANGULAR_VELOCITY = 0.001f; // Stop threshold (rad/s)
     static constexpr float TIMER_HZ = 60.0f;              // Timer frequency
+
+    // Motor physics constants
+    static constexpr float MOTOR_ACCELERATION = 8.0f;     // rad/s² - how fast motor reaches target (same direction)
+    static constexpr float MOTOR_OPPOSING_BRAKE = 80.0f;  // rad/s² - very fast stop when going against motor
+    static constexpr float MOTOR_FRICTION_BOOST = 0.7f;   // Extra friction when opposing motor direction
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(TapeWheelDisplay)
 };

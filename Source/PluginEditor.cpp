@@ -50,6 +50,9 @@ TapeVSTAudioProcessorEditor::~TapeVSTAudioProcessorEditor()
 
 void TapeVSTAudioProcessorEditor::setupUI()
 {
+    // Enable keyboard focus for spacebar handling
+    setWantsKeyboardFocus(true);
+
     // Tape wheel
     addAndMakeVisible(tapeWheel);
     tapeWheel.addListener(this);
@@ -163,9 +166,18 @@ void TapeVSTAudioProcessorEditor::timerCallback()
 
 void TapeVSTAudioProcessorEditor::updatePlayheadPosition()
 {
-    float position = audioProcessor.getPlaybackEngine().getCurrentPlayheadPosition();
-    tapeWheel.setPlayheadPosition(position);
-    waveformDisplay.setPlayheadPosition(position);
+    // When motor playback is active, the wheel drives the position
+    // Position updates flow: wheel → wheelPositionChanged → PlaybackEngine & waveform
+    // So we don't need to read back from PlaybackEngine
+
+    if (!motorPlaybackActive && !tapeWheel.isScrubbing())
+    {
+        // When not in motor mode and not scrubbing, sync from PlaybackEngine
+        // (for slice playback or other external position changes)
+        float position = audioProcessor.getPlaybackEngine().getCurrentPlayheadPosition();
+        tapeWheel.setPlayheadPosition(position);
+        waveformDisplay.setPlayheadPosition(position);
+    }
 }
 
 void TapeVSTAudioProcessorEditor::onNewRecordingAvailable()
@@ -185,30 +197,33 @@ void TapeVSTAudioProcessorEditor::onNewRecordingAvailable()
 }
 
 // TapeWheelDisplay::Listener
-void TapeVSTAudioProcessorEditor::scrubPositionChanged(float position)
+void TapeVSTAudioProcessorEditor::wheelPositionChanged(float position)
 {
-    // Position is now driven by PlaybackEngine based on velocity
-    // This callback is kept for interface compatibility but position
-    // updates come from PlaybackEngine via updatePlayheadPosition()
-    juce::ignoreUnused(position);
+    // Wheel position IS the playback position - they are tightly coupled
+    // Update PlaybackEngine and waveform display
+    audioProcessor.getPlaybackEngine().setScrubPosition(position);
+    waveformDisplay.setPlayheadPosition(position);
 }
 
-void TapeVSTAudioProcessorEditor::scrubVelocityChanged(float velocity)
+void TapeVSTAudioProcessorEditor::wheelVelocityChanged(float velocity)
 {
     // Update scrub velocity for audio playback
     audioProcessor.getPlaybackEngine().updateScrubVelocity(velocity);
 }
 
-void TapeVSTAudioProcessorEditor::scrubStarted()
+void TapeVSTAudioProcessorEditor::wheelPlaybackStarted()
 {
     // Start scrub playback mode
     audioProcessor.getPlaybackEngine().startScrubPlayback();
 }
 
-void TapeVSTAudioProcessorEditor::scrubEnded()
+void TapeVSTAudioProcessorEditor::wheelPlaybackStopped()
 {
-    // Stop scrub playback mode
-    audioProcessor.getPlaybackEngine().stopScrubPlayback();
+    // Stop scrub playback mode (only if motor is not running)
+    if (!motorPlaybackActive)
+    {
+        audioProcessor.getPlaybackEngine().stopScrubPlayback();
+    }
 }
 
 // WaveformDisplay::Listener
@@ -262,4 +277,44 @@ void TapeVSTAudioProcessorEditor::recordButtonClicked(bool isRecording)
 void TapeVSTAudioProcessorEditor::continuousRecordingChanged(bool continuous)
 {
     // Continuous recording parameter is managed by TransportControls via APVTS
+    juce::ignoreUnused(continuous);
+}
+
+bool TapeVSTAudioProcessorEditor::keyPressed(const juce::KeyPress& key)
+{
+    // Spacebar toggles motor playback
+    if (key == juce::KeyPress::spaceKey)
+    {
+        toggleMotorPlayback();
+        return true;
+    }
+
+    return false;
+}
+
+void TapeVSTAudioProcessorEditor::toggleMotorPlayback()
+{
+    setMotorPlayback(!motorPlaybackActive);
+}
+
+void TapeVSTAudioProcessorEditor::setMotorPlayback(bool enabled)
+{
+    // Only allow playback if there's a recording
+    if (enabled && audioProcessor.getRecordingEngine().getRecordingLengthInSamples() <= 0)
+        return;
+
+    motorPlaybackActive = enabled;
+
+    // Enable/disable motor on tape wheel
+    tapeWheel.setMotorEnabled(enabled);
+
+    // Start/stop scrub mode in PlaybackEngine
+    if (enabled)
+    {
+        audioProcessor.getPlaybackEngine().startScrubPlayback();
+    }
+    else
+    {
+        audioProcessor.getPlaybackEngine().stopScrubPlayback();
+    }
 }

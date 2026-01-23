@@ -33,15 +33,16 @@ public:
     // Component overrides
     void paint(juce::Graphics&) override;
     void resized() override;
+    bool keyPressed(const juce::KeyPress& key) override;
 
     // Timer
     void timerCallback() override;
 
     // TapeWheelDisplay::Listener
-    void scrubPositionChanged(float position) override;
-    void scrubVelocityChanged(float velocity) override;
-    void scrubStarted() override;
-    void scrubEnded() override;
+    void wheelPositionChanged(float position) override;
+    void wheelVelocityChanged(float velocity) override;
+    void wheelPlaybackStarted() override;
+    void wheelPlaybackStopped() override;
 
     // WaveformDisplay::Listener
     void sliceClicked(int sliceIndex) override;
@@ -57,12 +58,19 @@ public:
     // State
     EditorStateManager editorStateManager;
 
+    // Playback control
+    void toggleMotorPlayback();
+    void setMotorPlayback(bool enabled);
+
 private:
     void setupUI();
     void updatePlayheadPosition();
     void onNewRecordingAvailable();
 
     TapeVSTAudioProcessor& audioProcessor;
+
+    // Playback state
+    bool motorPlaybackActive = false;
 
     // UI Components
     TapeWheelDisplay tapeWheel;
