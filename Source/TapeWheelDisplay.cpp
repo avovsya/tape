@@ -80,8 +80,9 @@ void TapeWheelDisplay::drawPositionMarker(juce::Graphics& g, juce::Rectangle<flo
     auto center = bounds.getCentre();
     float radius = bounds.getWidth() / 2.0f;
 
-    // Position marker (playhead indicator)
-    float markerAngle = -juce::MathConstants<float>::halfPi + (playheadPosition * juce::MathConstants<float>::twoPi);
+    // Position marker follows wheel rotation, not buffer position
+    // This gives consistent visual feedback: 1 rotation = 1.8s of audio
+    float markerAngle = -juce::MathConstants<float>::halfPi + wheelAngle;
     float markerRadius = radius * 0.9f;
 
     juce::Point<float> markerPos(
@@ -329,18 +330,31 @@ void TapeWheelDisplay::updateFromAngularVelocity(float deltaTime)
 
 void TapeWheelDisplay::setPlayheadPosition(float position)
 {
-    // Always accept position updates from PlaybackEngine
-    // The playhead indicator shows where we are in the recording
-    // The wheel visual rotation is independent (driven by angular velocity)
-    playheadPosition = juce::jlimit(0.0f, 1.0f, position);
+    position = juce::jlimit(0.0f, 1.0f, position);
 
-    // Only sync wheel angle to position when NOT scrubbing
-    // During scrubbing, wheel angle is driven by user input / momentum
-    if (!isDragging && !isInMomentum)
+    // When NOT scrubbing, update wheel rotation based on audio time elapsed
+    // This maintains the 1.8s per rotation standard during normal playback
+    if (!isDragging && !isInMomentum && recordingLengthSamples > 0)
     {
-        wheelAngle = position * juce::MathConstants<float>::twoPi;
+        float positionDelta = position - lastPlayheadPosition;
+
+        // Handle wrap-around (looping)
+        if (positionDelta > 0.5f)
+            positionDelta -= 1.0f;
+        else if (positionDelta < -0.5f)
+            positionDelta += 1.0f;
+
+        // Convert position delta to audio time
+        float recordingDuration = static_cast<float>(recordingLengthSamples) / static_cast<float>(currentSampleRate);
+        float audioTimeDelta = positionDelta * recordingDuration;
+
+        // Convert audio time to wheel rotation (1 rotation = 1.8s)
+        float rotationDelta = (audioTimeDelta / SECONDS_PER_ROTATION) * juce::MathConstants<float>::twoPi;
+        wheelAngle += rotationDelta;
     }
 
+    lastPlayheadPosition = position;
+    playheadPosition = position;
     repaint();
 }
 

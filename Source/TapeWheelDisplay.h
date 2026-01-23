@@ -72,6 +72,7 @@ private:
     // Visual state
     float wheelAngle = 0.0f;           // Current wheel rotation angle (radians)
     float playheadPosition = 0.0f;     // Normalized position 0.0-1.0
+    float lastPlayheadPosition = 0.0f; // For tracking position changes
 
     // Physics state
     float angularVelocity = 0.0f;      // Radians per second
