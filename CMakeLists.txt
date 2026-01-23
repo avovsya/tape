@@ -23,21 +23,19 @@ if(BUILD_FOR_IOS)
     set(CMAKE_XCODE_ATTRIBUTE_ONLY_ACTIVE_ARCH "NO")
     set(CMAKE_XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "1,2") # iPhone and iPad
     set(CMAKE_XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY "iPhone Developer")
-    set(CMAKE_XCODE_ATTRIBUTE_DEVELOPMENT_TEAM "459NG4GM5R" CACHE STRING "Development Team ID")
+    # Apple Developer Team ID (from Morph project)
+    set(DEVELOPMENT_TEAM_ID "459NG4GM5R" CACHE STRING "Apple Developer Team ID")
+    set(CMAKE_XCODE_ATTRIBUTE_DEVELOPMENT_TEAM "${DEVELOPMENT_TEAM_ID}")
     set(CMAKE_XCODE_ATTRIBUTE_CODE_SIGN_STYLE "Automatic")
+
+    # Generate Xcode schemes for all targets
+    set(CMAKE_XCODE_GENERATE_SCHEME ON)
 
     # iOS-specific compiler flags
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-deprecated-declarations")
     set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wno-deprecated-declarations")
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -DJUCE_DISABLE_JUCE_VERSION_PRINTING=1")
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -DJUCE_DISABLE_CAUTIOUS_PARAMETER_ID_CHECKING=1")
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -DJUCE_USE_OGGVORBIS=0")
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -DJUCE_USE_MP3AUDIO_FORMAT=0")
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -DJUCE_USE_LAME_AUDIO_FORMAT=0")
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -DJUCE_USE_WINDOWS_MEDIA_FORMAT=0")
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -DJUCE_USE_FFMPEG=0")
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -DJUCE_USE_OPENGL=0")
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -DJUCE_USE_METAL=0")
 else()
     # macOS-specific settings
     if(APPLE)
@@ -51,6 +49,7 @@ add_subdirectory(JUCE)
 
 # Platform-specific plugin formats
 if(BUILD_FOR_IOS)
+    # iOS needs both Standalone (host app) and AUv3 (plugin extension embedded in the host)
     set(PLUGIN_FORMATS AUv3 Standalone)
 else()
     set(PLUGIN_FORMATS VST3 Standalone)
@@ -58,21 +57,29 @@ endif()
 
 # Create audio effect plugin
 juce_add_plugin(TapeVST
-    COMPANY_NAME "TapeAudio"
+    VERSION 1.0.0
+    COMPANY_NAME "dope"
     IS_SYNTH FALSE
     NEEDS_MIDI_INPUT TRUE
     NEEDS_MIDI_OUTPUT FALSE
     IS_MIDI_EFFECT FALSE
     EDITOR_WANTS_KEYBOARD_FOCUS FALSE
     COPY_PLUGIN_AFTER_BUILD TRUE
-    PLUGIN_MANUFACTURER_CODE Tape
-    PLUGIN_CODE Tpv1
+    PLUGIN_MANUFACTURER_CODE DOPE
+    PLUGIN_CODE TAPE
     FORMATS ${PLUGIN_FORMATS}
     PRODUCT_NAME "Tape VST"
-    BUNDLE_IDENTIFIER com.tape.TapeVST
-    VST3_CATEGORIES "Fx" "Generator"
-    AU_MAIN_TYPE "kAudioUnitType_Effect"
-    IPHONE_SCREEN_ORIENTATIONS UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown
+    PLUGIN_MANUFACTURER_EMAIL "contact@example.com"
+    PLUGIN_MANUFACTURER_WEBSITE "https://example.com"
+    BUNDLE_ID com.dope.tapevst
+    DISPLAY_NAME "Tape VST"
+    VST3_CATEGORIES "Fx|Generator"
+    AU_MAIN_TYPE "kAudioUnitType_MusicEffect"
+    IPHONE_SCREEN_ORIENTATIONS UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+    IPAD_SCREEN_ORIENTATIONS UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+    LAUNCH_STORYBOARD_FILE "${CMAKE_CURRENT_SOURCE_DIR}/Resources/LaunchScreen.storyboard"
+    CUSTOM_XCASSETS_FOLDER "${CMAKE_CURRENT_SOURCE_DIR}/Resources/Images.xcassets"
+    PLIST_TO_MERGE ${CMAKE_CURRENT_SOURCE_DIR}/Resources/Info.plist
 )
 
 # Generate JuceHeader.h
@@ -155,36 +162,35 @@ target_compile_definitions(TapeVST
         JUCE_VST3_CAN_REPLACE_VST2=0
         JUCE_DISABLE_JUCE_VERSION_PRINTING=1
         JUCE_DISABLE_CAUTIOUS_PARAMETER_ID_CHECKING=1
-        JUCE_USE_OGGVORBIS=0
-        JUCE_USE_MP3AUDIO_FORMAT=0
-        JUCE_USE_LAME_AUDIO_FORMAT=0
-        JUCE_USE_WINDOWS_MEDIA_FORMAT=0
-        JUCE_USE_FFMPEG=0
-        JUCE_USE_OPENGL=0
-        JUCE_USE_METAL=0
 )
 
-# Set code signing for iOS targets
+# Set code signing and debug info for iOS targets
 if(BUILD_FOR_IOS)
     set_target_properties(TapeVST PROPERTIES
-        XCODE_ATTRIBUTE_DEVELOPMENT_TEAM "459NG4GM5R"
+        XCODE_ATTRIBUTE_DEVELOPMENT_TEAM "${DEVELOPMENT_TEAM_ID}"
         XCODE_ATTRIBUTE_CODE_SIGN_STYLE "Automatic"
         XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY "iPhone Developer"
+        XCODE_ATTRIBUTE_DEBUG_INFORMATION_FORMAT "dwarf-with-dsym"
+        XCODE_ATTRIBUTE_GCC_GENERATE_DEBUGGING_SYMBOLS "YES"
     )
 
     if(TARGET TapeVST_Standalone)
         set_target_properties(TapeVST_Standalone PROPERTIES
-            XCODE_ATTRIBUTE_DEVELOPMENT_TEAM "459NG4GM5R"
+            XCODE_ATTRIBUTE_DEVELOPMENT_TEAM "${DEVELOPMENT_TEAM_ID}"
             XCODE_ATTRIBUTE_CODE_SIGN_STYLE "Automatic"
             XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY "iPhone Developer"
+            XCODE_ATTRIBUTE_DEBUG_INFORMATION_FORMAT "dwarf-with-dsym"
+            XCODE_ATTRIBUTE_GCC_GENERATE_DEBUGGING_SYMBOLS "YES"
         )
     endif()
 
     if(TARGET TapeVST_AUv3)
         set_target_properties(TapeVST_AUv3 PROPERTIES
-            XCODE_ATTRIBUTE_DEVELOPMENT_TEAM "459NG4GM5R"
+            XCODE_ATTRIBUTE_DEVELOPMENT_TEAM "${DEVELOPMENT_TEAM_ID}"
             XCODE_ATTRIBUTE_CODE_SIGN_STYLE "Automatic"
             XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY "iPhone Developer"
+            XCODE_ATTRIBUTE_DEBUG_INFORMATION_FORMAT "dwarf-with-dsym"
+            XCODE_ATTRIBUTE_GCC_GENERATE_DEBUGGING_SYMBOLS "YES"
         )
     endif()
 endif()
