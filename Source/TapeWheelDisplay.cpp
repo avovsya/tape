@@ -30,9 +30,20 @@ float TapeWheelDisplay::samplesToAngle(int64_t samples) const
     return rotations * juce::MathConstants<float>::twoPi;
 }
 
-void TapeWheelDisplay::notifyScrubDelta(int64_t deltaSamples)
+void TapeWheelDisplay::notifyScrubDelta(int64_t deltaSamples, float velocitySamplesPerSec)
 {
-    listeners.call([deltaSamples](Listener& l) { l.wheelScrubDelta(deltaSamples); });
+    listeners.call([deltaSamples, velocitySamplesPerSec](Listener& l) {
+        l.wheelScrubDelta(deltaSamples, velocitySamplesPerSec);
+    });
+}
+
+float TapeWheelDisplay::angularVelocityToSampleVelocity(float angularVel) const
+{
+    // Angular velocity (rad/s) → sample velocity (samples/s)
+    // 2π radians = 1 rotation = 1.8s × sampleRate samples
+    float samplesPerRadian = (SECONDS_PER_ROTATION * static_cast<float>(currentSampleRate)) /
+                              juce::MathConstants<float>::twoPi;
+    return angularVel * samplesPerRadian;
 }
 
 // === VISUAL SYNC ===
@@ -300,9 +311,10 @@ void TapeWheelDisplay::mouseDrag(const juce::MouseEvent& event)
     angularVelocity = angleDelta / timeDelta;
     angularVelocity = juce::jlimit(-25.0f, 25.0f, angularVelocity);
 
-    // Convert angle delta to sample delta and notify
+    // Convert angle delta to sample delta and notify with velocity
     int64_t deltaSamples = angleToSamples(angleDelta);
-    notifyScrubDelta(deltaSamples);
+    float velocitySamplesPerSec = angularVelocityToSampleVelocity(angularVelocity);
+    notifyScrubDelta(deltaSamples, velocitySamplesPerSec);
 
     // Update display position
     if (recordingLengthSamples > 0)
@@ -350,9 +362,13 @@ void TapeWheelDisplay::mouseWheelMove(const juce::MouseEvent&, const juce::Mouse
 
     wheelAngle += angleDelta;
 
-    // Convert to samples and notify
+    // Estimate velocity based on wheel movement (assume ~30fps input rate)
+    float estimatedAngularVelocity = angleDelta * 30.0f;
+
+    // Convert to samples and notify with velocity
     int64_t deltaSamples = angleToSamples(angleDelta);
-    notifyScrubDelta(deltaSamples);
+    float velocitySamplesPerSec = angularVelocityToSampleVelocity(estimatedAngularVelocity);
+    notifyScrubDelta(deltaSamples, velocitySamplesPerSec);
 
     // Update display position
     if (recordingLengthSamples > 0)
@@ -434,32 +450,25 @@ void TapeWheelDisplay::timerCallback()
             angularVelocity = motorTargetVelocity;
         }
 
-        // Update wheel visual and notify
+        // Update wheel visual ONLY (PlaybackEngine handles marker advancement)
         float angleDelta = angularVelocity * deltaTime;
         wheelAngle += angleDelta;
 
-        int64_t deltaSamples = angleToSamples(angleDelta);
-        notifyScrubDelta(deltaSamples);
+        // NOTE: Do NOT call notifyScrubDelta() here - PlaybackEngine advances marker
+        // when motor is running. Calling it here would cause double-speed playback.
 
-        // Update display position
-        if (recordingLengthSamples > 0)
-        {
-            int64_t currentSamples = angleToSamples(wheelAngle);
-            int64_t wrappedSamples = currentSamples % recordingLengthSamples;
-            if (wrappedSamples < 0)
-                wrappedSamples += recordingLengthSamples;
-            displayPosition = static_cast<float>(wrappedSamples) / static_cast<float>(recordingLengthSamples);
-        }
-
+        // Update display position (will be synced from PlaybackEngine via setMarkerSample)
         repaint();
     }
     else if (isInMomentum)
     {
-        // Motor off, momentum decaying
+        // Motor off, momentum decaying - scrub playback with friction
         if (std::abs(angularVelocity) < MIN_ANGULAR_VELOCITY)
         {
             angularVelocity = 0.0f;
             isInMomentum = false;
+            // Notify with zero velocity to stop scrub audio
+            notifyScrubDelta(0, 0.0f);
             stopTimer();
             repaint();
             return;
@@ -469,12 +478,13 @@ void TapeWheelDisplay::timerCallback()
         angularVelocity *= DEFAULT_WHEEL_FRICTION;
         angularVelocity -= angularVelocity * DEFAULT_WHEEL_DRAG;
 
-        // Update wheel visual and notify
+        // Update wheel visual and notify with velocity for scrub audio
         float angleDelta = angularVelocity * deltaTime;
         wheelAngle += angleDelta;
 
         int64_t deltaSamples = angleToSamples(angleDelta);
-        notifyScrubDelta(deltaSamples);
+        float velocitySamplesPerSec = angularVelocityToSampleVelocity(angularVelocity);
+        notifyScrubDelta(deltaSamples, velocitySamplesPerSec);
 
         // Update display position
         if (recordingLengthSamples > 0)

@@ -202,22 +202,31 @@ void TapeVSTAudioProcessorEditor::onNewRecordingAvailable()
 
 // === TapeWheelDisplay::Listener (delta-based) ===
 
-void TapeVSTAudioProcessorEditor::wheelScrubDelta(int64_t deltaSamples)
+void TapeVSTAudioProcessorEditor::wheelScrubDelta(int64_t deltaSamples, float velocitySamplesPerSec)
 {
     // Forward delta to PlaybackEngine (atomic operation)
     audioProcessor.getPlaybackEngine().scrubByDelta(deltaSamples);
+
+    // Update scrub velocity for audio playback
+    audioProcessor.getPlaybackEngine().updateScrubVelocity(velocitySamplesPerSec);
 }
 
 void TapeVSTAudioProcessorEditor::wheelInteractionStarted()
 {
-    // Pause motor advancement (audio continues from current position)
+    // Pause motor advancement
     audioProcessor.getPlaybackEngine().pauseMotor();
+
+    // Start scrub playback mode (enables audio output during scrubbing)
+    audioProcessor.getPlaybackEngine().startScrubPlayback();
 }
 
 void TapeVSTAudioProcessorEditor::wheelInteractionEnded()
 {
-    // Resume motor if it was enabled
+    // Resume motor if it was enabled (will take over audio playback)
     audioProcessor.getPlaybackEngine().resumeMotor();
+
+    // Note: Don't stop scrub playback here - momentum phase still needs it
+    // Scrub playback will stop when wheel stops (velocity reaches 0)
 }
 
 // === WaveformDisplay::Listener ===

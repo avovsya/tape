@@ -28,7 +28,8 @@ public:
         virtual ~Listener() = default;
 
         // Called when wheel moves (drag or momentum) - delta in samples
-        virtual void wheelScrubDelta(int64_t deltaSamples) = 0;
+        // velocitySamplesPerSec: current scrub velocity in samples/second (for audio playback)
+        virtual void wheelScrubDelta(int64_t deltaSamples, float velocitySamplesPerSec) = 0;
 
         // Called when user starts touching wheel
         virtual void wheelInteractionStarted() = 0;
@@ -92,8 +93,11 @@ private:
     // Convert samples to angle for visual display
     float samplesToAngle(int64_t samples) const;
 
-    // Notify listeners of sample delta
-    void notifyScrubDelta(int64_t deltaSamples);
+    // Notify listeners of sample delta and velocity
+    void notifyScrubDelta(int64_t deltaSamples, float velocitySamplesPerSec);
+
+    // Convert angular velocity (rad/s) to sample velocity (samples/s)
+    float angularVelocityToSampleVelocity(float angularVel) const;
 
     // Visual state
     float wheelAngle = 0.0f;           // Current wheel rotation angle (radians)

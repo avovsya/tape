@@ -40,7 +40,7 @@ public:
     void timerCallback() override;
 
     // TapeWheelDisplay::Listener (new delta-based interface)
-    void wheelScrubDelta(int64_t deltaSamples) override;
+    void wheelScrubDelta(int64_t deltaSamples, float velocitySamplesPerSec) override;
     void wheelInteractionStarted() override;
     void wheelInteractionEnded() override;
 

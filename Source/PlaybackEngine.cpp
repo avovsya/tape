@@ -141,6 +141,13 @@ void PlaybackEngine::pauseMotor()
 void PlaybackEngine::resumeMotor()
 {
     motorPaused.store(false, std::memory_order_relaxed);
+
+    // When motor resumes, stop scrub mode so motor takes over
+    if (motorEnabled.load(std::memory_order_relaxed))
+    {
+        scrubActive.store(false);
+        scrubVelocity.store(0.0f);
+    }
 }
 
 bool PlaybackEngine::isMotorPaused() const
@@ -185,25 +192,32 @@ void PlaybackEngine::processMotorPlayback(juce::AudioBuffer<float>& buffer)
     float speed = motorSpeed.load(std::memory_order_relaxed);
 
     // Calculate target velocity (samples per second)
+    // Priority: motor (when running and not paused) > scrub velocity
     float targetVelocity = 0.0f;
+
     if (motor && !paused)
     {
+        // Motor is running - use motor speed
         targetVelocity = static_cast<float>(currentSampleRate) * speed;
     }
-
-    // Also consider legacy scrub velocity
-    float legacyScrubVel = scrubVelocity.load(std::memory_order_relaxed);
-    if (std::abs(legacyScrubVel) > 1.0f)
+    else
     {
-        targetVelocity = legacyScrubVel;
+        // Motor paused or off - use scrub velocity if any
+        float legacyScrubVel = scrubVelocity.load(std::memory_order_relaxed);
+        if (std::abs(legacyScrubVel) > 1.0f)
+        {
+            targetVelocity = legacyScrubVel;
+        }
     }
 
     // Calculate smoothing coefficients
     float velSmoothCoeff = 1.0f - std::exp(-1.0f / (VELOCITY_SMOOTHING_MS * 0.001f * static_cast<float>(currentSampleRate)));
     float gainSmoothCoeff = 1.0f - std::exp(-1.0f / (GAIN_SMOOTHING_MS * 0.001f * static_cast<float>(currentSampleRate)));
 
-    // Motor envelope (fade in/out on enable/disable)
-    float targetMotorEnvelope = (motor && !paused) ? 1.0f : 0.0f;
+    // Audio envelope - enabled when motor running OR scrubbing with velocity
+    bool scrubbing = scrubActive.load(std::memory_order_relaxed);
+    bool shouldPlayAudio = (motor && !paused) || (scrubbing && std::abs(targetVelocity) > 1.0f);
+    float targetMotorEnvelope = shouldPlayAudio ? 1.0f : 0.0f;
 
     // Check for direction change (sign of velocity crosses zero)
     float currentVelocitySign = (targetVelocity >= 0.0f) ? 1.0f : -1.0f;
